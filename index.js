@@ -67,8 +67,22 @@ const {
   default: makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion
+  fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion
 } = require('@whiskeysockets/baileys');
+
+// Stale WA version => 405 "Connection Failure". Prefer live WA Web version.
+async function getWaVersion() {
+  try {
+    const r = await fetchLatestWaWebVersion({});
+    if (r?.version && !r.error) return r.version;
+  } catch {}
+  try {
+    const r = await fetchLatestBaileysVersion();
+    if (r?.version) return r.version;
+  } catch {}
+  return undefined; // Baileys built-in default
+}
 const qrcode = require('qrcode-terminal');
 const config = require('./config');
 const handler = require('./handler');
@@ -230,7 +244,7 @@ async function startBot() {
   }
 
   const { state, saveCreds } = await useMultiFileAuthState(sessionFolder);
-  const { version } = await fetchLatestBaileysVersion();
+  const version = await getWaVersion();
 
   // Use suppressed logger for socket
   const suppressedLogger = createSuppressedLogger('silent');
@@ -299,11 +313,12 @@ async function startBot() {
       if (statusCode === 515 || statusCode === 503 || statusCode === 408) {
         console.log(`⚠️ Connection closed (${statusCode}). Reconnecting...`);
       } else {
-        console.log('Connection closed due to:', errorMessage, '\nReconnecting:', shouldReconnect);
+        console.log('Connection closed due to:', errorMessage, `(code ${statusCode})`, '\nReconnecting:', shouldReconnect);
       }
 
       if (shouldReconnect) {
-        setTimeout(() => startBot(), 3000);
+        // 405 = WA rejected client version; back off, don't hammer
+        setTimeout(() => startBot(), statusCode === 405 ? 15000 : 3000);
       }
     } else if (connection === 'open') {
       console.log('\n✅ Bot connected successfully!');
@@ -530,4 +545,3 @@ process.on('unhandledRejection', (err) => {
 
 // Export store for use in commands
 module.exports = { store };
-
