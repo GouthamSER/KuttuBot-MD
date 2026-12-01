@@ -108,9 +108,25 @@ function cleanupPuppeteerCache() {
 }
 
 // Optimized in-memory store with hard limits (Map-based for better memory management)
+// Find view-once media node inside a message (wrapped or flagged), or null
+const findViewOnceNode = (message) => {
+  if (!message) return null;
+  const wrapped = message.viewOnceMessageV2Extension?.message
+    || message.viewOnceMessageV2?.message
+    || message.viewOnceMessage?.message;
+  const m = wrapped || message;
+  for (const t of ['imageMessage', 'videoMessage', 'audioMessage']) {
+    if (m[t] && (wrapped || m[t].viewOnce)) return { mtype: t, node: m[t] };
+  }
+  return null;
+};
+
 const store = {
   messages: new Map(), // Use Map instead of plain object
   maxPerChat: 20, // Limit to 20 messages per chat
+  // View-once media nodes (kept so .vv works: WhatsApp strips media url/key from quoted copies)
+  viewOnce: new Map(),
+  maxViewOnce: 100,
 
   bind: (ev) => {
     ev.on('messages.upsert', ({ messages }) => {
@@ -124,6 +140,15 @@ const store = {
 
         const chatMsgs = store.messages.get(jid);
         chatMsgs.set(msg.key.id, msg);
+
+        // Cache view-once media (only the media node, small)
+        const vo = findViewOnceNode(msg.message);
+        if (vo) {
+          store.viewOnce.set(msg.key.id, vo);
+          if (store.viewOnce.size > store.maxViewOnce) {
+            store.viewOnce.delete(store.viewOnce.keys().next().value);
+          }
+        }
 
         // Aggressive cleanup per chat - keep only recent messages
         if (chatMsgs.size > store.maxPerChat) {
@@ -507,7 +532,7 @@ http.createServer((req, res) => {
 // Proactively delete Puppeteer cache so it doesn't fill disk on panels
 cleanupPuppeteerCache();
 
-startBot().catch(err => {
+require('./database').init().then(() => startBot()).catch(err => {
   console.error('Error starting bot:', err);
   process.exit(1);
 });
@@ -545,3 +570,4 @@ process.on('unhandledRejection', (err) => {
 
 // Export store for use in commands
 module.exports = { store };
+

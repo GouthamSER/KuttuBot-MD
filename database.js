@@ -13,37 +13,73 @@ const WARNINGS_DB = path.join(DB_PATH, 'warnings.json');
 const MODS_DB = path.join(DB_PATH, 'mods.json');
 const ANTIGROUP_DB = path.join(DB_PATH, 'antigroup.json');
 
-// Initialize database directory
+// ==========================================
+// Storage layer
+//  - No MONGODB_URI: JSON files in ./database (old behavior)
+//  - MONGODB_URI set: MongoDB is source of truth. Shared by every host
+//    (Koyeb, Render, Heroku...) so blocked groups, settings, mods, warnings
+//    and users are the same everywhere.
+// Public API stays synchronous: data lives in an in-memory cache,
+// writes are pushed to Mongo in the background, other hosts' changes are
+// pulled every MONGO_SYNC_INTERVAL seconds.
+// ==========================================
+
 if (!fs.existsSync(DB_PATH)) {
   fs.mkdirSync(DB_PATH, { recursive: true });
 }
 
-// Initialize database files
-const initDB = (filePath, defaultData = {}) => {
-  if (!fs.existsSync(filePath)) {
-    fs.writeFileSync(filePath, JSON.stringify(defaultData, null, 2));
+const DEFAULTS = {
+  groups: {},
+  users: {},
+  warnings: {},
+  mods: { moderators: [] },
+  antigroup: { blockedGroups: {} }
+};
+const FILES = {
+  groups: GROUPS_DB,
+  users: USERS_DB,
+  warnings: WARNINGS_DB,
+  mods: MODS_DB,
+  antigroup: ANTIGROUP_DB
+};
+const nameOf = (filePath) => Object.keys(FILES).find(k => FILES[k] === filePath);
+
+const MONGO_URI = process.env.MONGODB_URI || process.env.MONGO_URI || config.mongoUri || '';
+const MONGO_DB_NAME = process.env.MONGODB_DB || config.mongoDbName || 'kuttubot';
+const SYNC_MS = Math.max(5, Number(process.env.MONGO_SYNC_INTERVAL || 30)) * 1000;
+
+const cache = {};          // name -> live object (same shape as the old JSON file)
+const snapshot = {};       // name -> { key: JSON string } last known state in Mongo
+let mongoDb = null;
+let pendingWrites = 0;
+let writeChain = Promise.resolve();
+
+const clone = (o) => JSON.parse(JSON.stringify(o));
+
+// cache object <-> flat { key: value } entries (one Mongo doc per key)
+const toEntries = (name, data) => {
+  if (name === 'mods') {
+    const out = {};
+    (data?.moderators || []).forEach(id => { out[id] = true; });
+    return out;
   }
+  if (name === 'antigroup') return { ...(data?.blockedGroups || {}) };
+  return { ...(data || {}) };
+};
+const fromEntries = (name, entries) => {
+  if (name === 'mods') return { moderators: Object.keys(entries) };
+  if (name === 'antigroup') return { blockedGroups: entries };
+  return entries;
 };
 
-initDB(GROUPS_DB, {});
-initDB(USERS_DB, {});
-initDB(WARNINGS_DB, {});
-initDB(MODS_DB, { moderators: [] });
-initDB(ANTIGROUP_DB, { blockedGroups: {} });
-
-// Read database
-const readDB = (filePath) => {
+const readFileDB = (filePath, fallback) => {
   try {
-    const data = fs.readFileSync(filePath, 'utf-8');
-    return JSON.parse(data);
-  } catch (error) {
-    console.error(`Error reading database: ${error.message}`);
-    return {};
+    return JSON.parse(fs.readFileSync(filePath, 'utf-8'));
+  } catch {
+    return clone(fallback);
   }
 };
-
-// Write database
-const writeDB = (filePath, data) => {
+const writeFileDB = (filePath, data) => {
   try {
     fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
     return true;
@@ -51,6 +87,120 @@ const writeDB = (filePath, data) => {
     console.error(`Error writing database: ${error.message}`);
     return false;
   }
+};
+
+// Load JSON files into cache (always, also used as Mongo seed / offline fallback)
+for (const name of Object.keys(FILES)) {
+  if (!fs.existsSync(FILES[name])) writeFileDB(FILES[name], DEFAULTS[name]);
+  cache[name] = readFileDB(FILES[name], DEFAULTS[name]);
+}
+
+const pullFromMongo = async (name) => {
+  const docs = await mongoDb.collection(name).find({}).toArray();
+  const entries = {};
+  const snap = {};
+  for (const d of docs) {
+    entries[d._id] = d.v;
+    snap[d._id] = JSON.stringify(d.v);
+  }
+  return { entries, snap };
+};
+
+const pushToMongo = (name, data) => {
+  const entries = toEntries(name, data);
+  const prev = snapshot[name] || {};
+  const ops = [];
+  const nextSnap = {};
+  for (const [k, v] of Object.entries(entries)) {
+    const str = JSON.stringify(v);
+    nextSnap[k] = str;
+    if (prev[k] !== str) {
+      ops.push({ updateOne: { filter: { _id: k }, update: { $set: { v } }, upsert: true } });
+    }
+  }
+  for (const k of Object.keys(prev)) {
+    if (!(k in entries)) ops.push({ deleteOne: { filter: { _id: k } } });
+  }
+  if (!ops.length) return;
+  snapshot[name] = nextSnap;
+  pendingWrites++;
+  writeChain = writeChain
+    .then(() => mongoDb.collection(name).bulkWrite(ops, { ordered: false }))
+    .catch(err => console.error(`[mongo] write ${name} failed:`, err.message))
+    .finally(() => { pendingWrites--; });
+};
+
+const refreshFromMongo = async () => {
+  if (!mongoDb || pendingWrites > 0) return; // never clobber unsent local writes
+  for (const name of Object.keys(FILES)) {
+    try {
+      const { entries, snap } = await pullFromMongo(name);
+      if (pendingWrites > 0) return;
+      cache[name] = fromEntries(name, entries);
+      snapshot[name] = snap;
+      writeFileDB(FILES[name], cache[name]); // local copy = offline backup
+    } catch (err) {
+      console.error(`[mongo] refresh ${name} failed:`, err.message);
+    }
+  }
+};
+
+let initPromise = null;
+/**
+ * Call once at startup and await it before handling messages.
+ * Safe without MongoDB (no-op).
+ */
+const init = () => {
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    if (!MONGO_URI) {
+      console.log('🗄️  Database: local JSON files (set MONGODB_URI to share data across hosts)');
+      return false;
+    }
+    try {
+      const { MongoClient } = require('mongodb');
+      const client = new MongoClient(MONGO_URI, { serverSelectionTimeoutMS: 15000 });
+      await client.connect();
+      mongoDb = client.db(MONGO_DB_NAME);
+
+      for (const name of Object.keys(FILES)) {
+        const { entries, snap } = await pullFromMongo(name);
+        if (Object.keys(entries).length === 0) {
+          // First run on this DB: seed from local JSON (migration)
+          cache[name] = readFileDB(FILES[name], DEFAULTS[name]);
+          snapshot[name] = {};
+          pushToMongo(name, cache[name]);
+        } else {
+          cache[name] = fromEntries(name, entries);
+          snapshot[name] = snap;
+        }
+      }
+      await writeChain;
+
+      const timer = setInterval(refreshFromMongo, SYNC_MS);
+      if (timer.unref) timer.unref();
+      console.log(`🗄️  Database: MongoDB connected (${MONGO_DB_NAME}), sync every ${SYNC_MS / 1000}s`);
+      return true;
+    } catch (err) {
+      mongoDb = null;
+      console.error('🗄️  MongoDB failed, using local JSON files:', err.message);
+      return false;
+    }
+  })();
+  return initPromise;
+};
+
+// Read database (live cache object, mutate then writeDB like before)
+const readDB = (filePath) => cache[nameOf(filePath)] || {};
+
+// Write database
+const writeDB = (filePath, data) => {
+  const name = nameOf(filePath);
+  if (!name) return false;
+  cache[name] = data;
+  const ok = writeFileDB(filePath, data);
+  if (mongoDb) pushToMongo(name, data);
+  return ok;
 };
 
 // Group Settings
@@ -316,6 +466,7 @@ const getBlockedGroupsList = () => {
 };
 
 module.exports = {
+  init,
   getGroupSettings,
   updateGroupSettings,
   getUser,

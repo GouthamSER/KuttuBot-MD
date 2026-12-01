@@ -11,6 +11,9 @@ module.exports = {
     botName: 'Kuttu Bot MD',
     prefix: '.',
     sessionName: 'session',
+    // MongoDB (optional). Same URI on every host (Koyeb, Render, ...) = shared blocked groups, settings, mods, warnings, users.
+    mongoUri: process.env.MONGODB_URI || '',
+    mongoDbName: process.env.MONGODB_DB || 'kuttubot',
     sessionID: process.env.SESSION_ID || '',
     newsletterJid: '120363161513685998@newsletter', // Newsletter JID for menu forwarding
     updateZipUrl: 'https://github.com/GouthamSER/KuttuBot-MD/archive/refs/heads/main.zip', // Used for local/VPS update (ZIP)
