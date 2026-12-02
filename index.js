@@ -5,6 +5,28 @@ process.env.PUPPETEER_SKIP_DOWNLOAD = 'true';
 process.env.PUPPETEER_SKIP_CHROMIUM_DOWNLOAD = 'true';
 process.env.PUPPETEER_CACHE_DIR = process.env.PUPPETEER_CACHE_DIR || '/tmp/puppeteer_cache_disabled';
 
+// YouTube (yt-search) replies with >16KB headers (cookies) => "Parse Error: Header overflow"
+// (HPE_HEADER_OVERFLOW). Raise limit for every http/https request made by any library.
+(() => {
+  const http = require('http');
+  const https = require('https');
+  const LIMIT = 256 * 1024;
+  for (const mod of [http, https]) {
+    for (const fn of ['request', 'get']) {
+      const orig = mod[fn];
+      mod[fn] = function (...args) {
+        const i = typeof args[0] === 'string' || args[0] instanceof URL ? 1 : 0;
+        if (args[i] && typeof args[i] === 'object' && typeof args[i] !== 'function') {
+          if (args[i].maxHeaderSize === undefined) args[i] = { ...args[i], maxHeaderSize: LIMIT };
+        } else if (typeof args[i] === 'function' || args[i] === undefined) {
+          args.splice(i, 0, { maxHeaderSize: LIMIT });
+        }
+        return orig.apply(this, args);
+      };
+    }
+  }
+})();
+
 const { initializeTempSystem } = require('./utils/tempManager');
 const { startCleanup } = require('./utils/cleanup');
 initializeTempSystem();
@@ -13,6 +35,7 @@ startCleanup();
 const originalConsoleLog = console.log;
 const originalConsoleError = console.error;
 const originalConsoleWarn = console.warn;
+const originalConsoleInfo = console.info;
 
 const forbiddenPatternsConsole = [
   'closing session',
@@ -58,6 +81,13 @@ console.warn = (...args) => {
   const message = args.map(a => typeof a === 'string' ? a : typeof a === 'object' ? safeStringify(a) : String(a)).join(' ').toLowerCase();
   if (!forbiddenPatternsConsole.some(pattern => message.includes(pattern))) {
     originalConsoleWarn.apply(console, args);
+  }
+};
+
+console.info = (...args) => {
+  const message = args.map(a => typeof a === 'string' ? a : typeof a === 'object' ? safeStringify(a) : String(a)).join(' ').toLowerCase();
+  if (!forbiddenPatternsConsole.some(pattern => message.includes(pattern))) {
+    originalConsoleInfo.apply(console, args);
   }
 };
 
@@ -570,4 +600,3 @@ process.on('unhandledRejection', (err) => {
 
 // Export store for use in commands
 module.exports = { store };
-
