@@ -2,7 +2,7 @@
  * Video Downloader - Download video from YouTube
  */
 
-const yts = require('yt-search');
+const ytSearch = require('../../utils/ytSearch');
 const APIs = require('../../utils/api');
 const config = require('../../config');
 
@@ -35,7 +35,12 @@ module.exports = {
         videoUrl = searchQuery;
       } else {
         // Search YouTube for the video
-        const { videos } = await yts(searchQuery);
+        let videos = [];
+        try {
+          ({ videos } = await ytSearch.search(searchQuery));
+        } catch (searchErr) {
+          console.error('[VIDEO] search failed:', searchErr.message);
+        }
         if (!videos || videos.length === 0) {
           return await sock.sendMessage(chatId, {
             text: 'No videos found!'

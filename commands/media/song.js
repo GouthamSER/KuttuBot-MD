@@ -2,7 +2,7 @@
  * Song Downloader - Download audio from YouTube
  */
 
-const yts = require('yt-search');
+const ytSearch = require('../../utils/ytSearch');
 const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
@@ -44,7 +44,7 @@ module.exports = {
           const idMatch = video.url.match(/(?:youtu\.be\/|v=|shorts\/|embed\/)([a-zA-Z0-9_-]{11})/);
           if (idMatch) {
             video.thumbnail = `https://i.ytimg.com/vi/${idMatch[1]}/hqdefault.jpg`;
-            const info = await yts({ videoId: idMatch[1] }).catch(() => null);
+            const info = await ytSearch.info(idMatch[1]);
             if (info) {
               video.title = info.title;
               video.timestamp = info.timestamp;
@@ -53,7 +53,12 @@ module.exports = {
           }
         } catch (e) {}
       } else {
-        const search = await yts(text);
+        let search;
+        try {
+          search = await ytSearch.search(text);
+        } catch (searchErr) {
+          console.error('Song search failed:', searchErr.message);
+        }
         if (!search || !search.videos.length) {
           return await sock.sendMessage(chatId, { 
             text: 'No results found.' 

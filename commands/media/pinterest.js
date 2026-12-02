@@ -84,6 +84,29 @@ module.exports = {
         console.log('Knight pinterest failed, falling back to nexray:', knightErr.message);
       }
 
+      // Fallback 2: btch backend
+      try {
+        const { collectUrls } = require('../../utils/providers');
+        const b = await APIs.btch.pinterest(pinterestUrl);
+        if (b.status) {
+          const urls = [...new Set(collectUrls(b))].filter((u) => u !== pinterestUrl);
+          const vid = urls.find((u) => /\.(mp4|mov|webm|m3u8)(\?|$)/i.test(u));
+          const img = urls.find((u) => /\.(jpe?g|png|webp|gif)(\?|$)/i.test(u)) || urls[0];
+          const bcap = `📌 *${b.result?.title || 'Pinterest Pin'}*\n\n*DOWNLOADED BY ${config.botName.toUpperCase()}*`;
+          if (vid) {
+            const vr = await axios.get(vid, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: 100 * 1024 * 1024, headers: { 'Referer': 'https://www.pinterest.com/' } });
+            await sock.sendMessage(extra.from, { video: Buffer.from(vr.data), caption: bcap }, { quoted: msg });
+            return;
+          }
+          if (img) {
+            await sock.sendMessage(extra.from, { image: { url: img }, caption: bcap }, { quoted: msg });
+            return;
+          }
+        }
+      } catch (btchErr) {
+        console.log('btch pinterest failed, falling back to nexray:', btchErr.message);
+      }
+
       // Fallback: Call Pinterest API
       const apiUrl = `https://api.nexray.web.id/downloader/pinterest?url=${encodeURIComponent(pinterestUrl)}`;
       
