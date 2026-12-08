@@ -384,26 +384,26 @@ const mk = (list, fn, kind) => list.map(([name, tpl]) => fn(name, tpl, kind));
 
 function buildAudio() {
   return [
+    { name: 'btch-yt-mp3', run: async (u) => btchYt(u, 'mp3') }, // primary
     { name: 'savetube-mp3', run: (u) => savetube(u, 'mp3') },
     { name: 'ymcdn-mp3', run: (u) => ymcdn(u, 'mp3') },
-    { name: 'btch-yt-mp3', run: async (u) => btchYt(u, 'mp3') },
     ...mk(YT_AUDIO_ENDPOINTS, genericYt, 'audio'),
     ...envList('YT_AUDIO_APIS').map((t, i) => genericYt(`custom-audio-${i + 1}`, t, 'audio'))
   ];
 }
 function buildVideo() {
   return [
+    { name: 'btch-yt-mp4', run: async (u) => btchYt(u, 'mp4') }, // primary
     { name: 'savetube-mp4', run: (u) => savetube(u, VIDEO_QUALITY) },
     { name: 'ymcdn-mp4', run: (u) => ymcdn(u, 'mp4') },
-    { name: 'btch-yt-mp4', run: async (u) => btchYt(u, 'mp4') },
     ...mk(YT_VIDEO_ENDPOINTS, genericYt, 'video'),
     ...envList('YT_VIDEO_APIS').map((t, i) => genericYt(`custom-video-${i + 1}`, t, 'video'))
   ];
 }
 function buildInstagram() {
   return [
-    ...AJAX_HOSTS.map(ajaxProvider),
     { name: 'btch-ig', run: async (u) => { const r = await btch.igdl(u); if (!r.status || !r.result?.length) throw new Error(r.message || 'btch igdl: no media'); return { data: r.result.filter((x) => x.url).map((x) => ({ url: x.url })) }; } },
+    ...AJAX_HOSTS.map(ajaxProvider),
     ...mk(IG_ENDPOINTS, (n, t) => genericIg(n, t)),
     ...envList('IG_APIS').map((t, i) => genericIg(`custom-ig-${i + 1}`, t))
   ];
@@ -435,4 +435,4 @@ async function instagram(url) {
   return { ...value, provider };
 }
 
-module.exports = { ytAudio, ytVideo, instagram, guarded, hedged, status, reset, isOpen, REGISTRY, ytId, pickUrl, collectUrls, parseAjaxHtml, savetubeDecrypt };
+module.exports = { btchYt, ytAudio, ytVideo, instagram, guarded, hedged, status, reset, isOpen, REGISTRY, ytId, pickUrl, collectUrls, parseAjaxHtml, savetubeDecrypt };

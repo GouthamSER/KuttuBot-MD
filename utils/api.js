@@ -83,6 +83,9 @@ const APIs = {
   knightExtractMedia,
   btchGet,
   btch,
+  // btch youtube (primary for song/video). -> { download, title, thumbnail }
+  btchYtAudio: (url) => providers.btchYt(url, 'mp3'),
+  btchYtVideo: (url) => providers.btchYt(url, 'mp4'),
   ytAudioMulti: (url) => providers.ytAudio(url),
   ytVideoMulti: (url) => providers.ytVideo(url),
 
@@ -273,7 +276,7 @@ const APIs = {
     }
   },
 
-  // Drop-in for ruhend igdl(): Knight (fast fail, 1 retry) -> btch -> ruhend. Returns { data:[{url,type}] }
+  // Drop-in for ruhend igdl(): btch (primary) -> Knight -> multi-provider -> ruhend. Returns { data:[{url,type}] }
   // Every provider's output is filtered: snapsave-based scrapers sometimes return junk like
   // "https://snapsave.app&dl=1" (no real media host) -> ENOTFOUND.
   // Throws Error with .code = 'RATE_LIMIT' | 'TIMEOUT' | 'NO_MEDIA'.
@@ -300,7 +303,18 @@ const APIs = {
       if (/timeout|ETIMEDOUT|ECONNABORTED/i.test(msg)) timedOut = true;
     };
 
-    // Knight: 8s timeout, 1 retry (only for 429 / timeout)
+    // 1) btch igdl (primary)
+    try {
+      const b = await btch.igdl(url);
+      const data = b.status ? clean((b.result || []).filter((x) => x.url).map((x) => ({ url: x.url }))) : [];
+      if (data.length) return { data };
+      console.log('btch igdl returned no valid media:', b.message || '');
+    } catch (e) {
+      note(e);
+      console.log('btch igdl failed:', e.message);
+    }
+
+    // 2) Knight: 8s timeout, 1 retry (only for 429 / timeout)
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
         const k = await APIs.getKnightMedia('instagram', url, 8000);
@@ -723,13 +737,7 @@ const APIs = {
   
   // TikTok Download API
   getTikTokDownload: async (url) => {
-    try {
-      const k = await APIs.getKnightMedia('tiktok', url);
-      const vid = k.media.find(m => m.type !== 'image') || k.media[0];
-      return { videoUrl: vid.url, title: k.title || 'TikTok Video' };
-    } catch (e) {
-      console.log('Knight tiktok failed, falling back to Siputzx:', e.message);
-    }
+    // 1) btch ttdl (primary)
     try {
       const t = await btch.ttdl(url);
       const v = t.status && Array.isArray(t.video) ? t.video.find((x) => typeof x === 'string' && /^https?:/.test(x)) : null;
@@ -738,6 +746,15 @@ const APIs = {
     } catch (e) {
       console.log('btch ttdl failed:', e.message);
     }
+    // 2) Knight
+    try {
+      const k = await APIs.getKnightMedia('tiktok', url);
+      const vid = k.media.find(m => m.type !== 'image') || k.media[0];
+      return { videoUrl: vid.url, title: k.title || 'TikTok Video' };
+    } catch (e) {
+      console.log('Knight tiktok failed, falling back to Siputzx:', e.message);
+    }
+    // 3) Siputzx
     const apiUrl = `https://api.siputzx.my.id/api/d/tiktok?url=${encodeURIComponent(url)}`;
     try {
       const response = await axios.get(apiUrl, { 

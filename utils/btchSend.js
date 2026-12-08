@@ -7,6 +7,10 @@ const axios = require('axios');
 const config = require('../config');
 const { btch } = require('./btch');
 const { collectUrls } = require('./providers');
+const APIs = require('./api');
+
+// btch endpoint -> Knight service name (only platforms Knight supports)
+const KNIGHT_SERVICES = { twitter: 'twitter', pinterest: 'pinterest' };
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const MAX_SEND = 100 * 1024 * 1024;
@@ -102,13 +106,39 @@ function makeBtchCommand(o) {
 
       await extra.react('⏳');
       try {
-        const r = await btch[o.endpoint](url);
-        if (!r.status) {
-          await extra.react('❌');
-          return extra.reply(`❌ Could not download from ${o.label}: ${String(r.message || 'no result').slice(0, 120)}\n_The post may be private/deleted, or the download server is busy._`);
+        // Source order: btch endpoint (primary) -> btch aio -> Knight (if platform supported) -> give up
+        const sources = [{ name: `btch-${o.endpoint}`, run: () => btch[o.endpoint](url) }];
+        if (o.endpoint !== 'aio') sources.push({ name: 'btch-aio', run: () => btch.aio(url) });
+        if (KNIGHT_SERVICES[o.endpoint]) {
+          sources.push({
+            name: 'knight',
+            run: async () => {
+              const k = await APIs.getKnightMedia(KNIGHT_SERVICES[o.endpoint], url);
+              return { status: true, title: k.title, media: k.media.map((m) => m.url) };
+            }
+          });
         }
-        const urls = [...new Set(collectUrls(r))].filter((u) => u !== url);
-        if (!urls.length) { await extra.react('❌'); return extra.reply(`❌ No downloadable media found on that ${o.label} link.`); }
+        let r = null;
+        let urls = [];
+        let lastMsg = '';
+        for (const src of sources) {
+          try {
+            const res = await src.run();
+            if (!res || !res.status) { lastMsg = res?.message || 'no result'; console.log(`[${o.name}] ${src.name}: ${lastMsg}`); continue; }
+            const found = [...new Set(collectUrls(res))].filter((u) => u !== url);
+            if (!found.length) { lastMsg = 'no media urls'; console.log(`[${o.name}] ${src.name}: no media urls`); continue; }
+            r = res; urls = found;
+            console.log(`[${o.name}] OK via ${src.name}`);
+            break;
+          } catch (e) {
+            lastMsg = e.message;
+            console.log(`[${o.name}] ${src.name} failed: ${e.message}`);
+          }
+        }
+        if (!r) {
+          await extra.react('❌');
+          return extra.reply(`❌ Could not download from ${o.label}: ${String(lastMsg || 'no result').slice(0, 120)}\n_The post may be private/deleted, or the download server is busy._`);
+        }
 
         const items = [];
         for (const u of urls.slice(0, MAX_ITEMS + 4)) {
