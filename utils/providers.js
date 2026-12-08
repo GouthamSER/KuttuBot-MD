@@ -16,7 +16,7 @@
 
 const axios = require('axios');
 const crypto = require('crypto');
-const { btch } = require('./btch');
+const { btch, btchGet } = require('./btch');
 
 const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 const HEDGE_MS = parseInt(process.env.PROVIDER_HEDGE_MS || '4000', 10);
@@ -254,12 +254,54 @@ async function ymcdn(url, format) {
 }
 
 // ---- btch backend (hostinger-bot/btch-downloader endpoints) ----
+// Backend is flaky and its response shape drifts (logs: "no mp3 url" while mp4 works, or the reverse).
+// So: read the RAW json, find the url by key name anywhere in it, retry once, and for audio fall back
+// to the mp4 url (song.js converts any container to mp3 with ffmpeg).
+const KEY_AUDIO = /^(mp3|audio|audio_url|audiourl|download_mp3|dlmp3|url_mp3)$/i;
+const KEY_VIDEO = /^(mp4|video|video_url|videourl|download_mp4|dlmp4|url_mp4)$/i;
+
+function findByKey(node, re, depth = 0) {
+  if (node == null || depth > 6) return null;
+  if (Array.isArray(node)) {
+    for (const x of node) { const r = findByKey(x, re, depth + 1); if (r) return r; }
+    return null;
+  }
+  if (typeof node === 'object') {
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (re.test(k)) {
+        if (typeof v === 'string' && /^https?:\/\//i.test(v)) return v;
+        const r = pickUrl(v);
+        if (r) return r;
+      }
+    }
+    for (const k of Object.keys(node)) {
+      if (node[k] && typeof node[k] === 'object') { const r = findByKey(node[k], re, depth + 1); if (r) return r; }
+    }
+  }
+  return null;
+}
+
 async function btchYt(url, kind) {
-  const r = await btch.youtube(url);
-  if (!r.status) throw new Error(r.message || 'btch youtube failed');
-  const link = kind === 'mp3' ? r.mp3 : r.mp4;
-  if (!link || !/^https?:/.test(link)) throw new Error(`btch youtube: no ${kind} url`);
-  return { download: link, title: r.title || '', thumbnail: r.thumbnail };
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const raw = await btchGet('youtube', url, 45000);
+      const audio = findByKey(raw, KEY_AUDIO);
+      const video = findByKey(raw, KEY_VIDEO);
+      const link = kind === 'mp3' ? (audio || video) : (video || null);
+      if (link) {
+        const j = raw?.result || raw?.data || raw || {};
+        return { download: link, title: j.title || raw?.title || '', thumbnail: j.thumbnail || raw?.thumbnail, converted: kind === 'mp3' && !audio };
+      }
+      const shape = raw && typeof raw === 'object' ? Object.keys(raw).slice(0, 8).join(',') : typeof raw;
+      lastErr = new Error(`btch youtube: no ${kind} url (response keys: ${shape})`);
+    } catch (e) {
+      lastErr = e;
+    }
+    if (attempt === 0) await sleep(1500);
+  }
+  throw lastErr;
 }
 
 // ---- generic JSON endpoint factory ----
@@ -397,42 +439,4 @@ function buildVideo() {
     { name: 'savetube-mp4', run: (u) => savetube(u, VIDEO_QUALITY) },
     { name: 'ymcdn-mp4', run: (u) => ymcdn(u, 'mp4') },
     ...mk(YT_VIDEO_ENDPOINTS, genericYt, 'video'),
-    ...envList('YT_VIDEO_APIS').map((t, i) => genericYt(`custom-video-${i + 1}`, t, 'video'))
-  ];
-}
-function buildInstagram() {
-  return [
-    { name: 'btch-ig', run: async (u) => { const r = await btch.igdl(u); if (!r.status || !r.result?.length) throw new Error(r.message || 'btch igdl: no media'); return { data: r.result.filter((x) => x.url).map((x) => ({ url: x.url })) }; } },
-    ...AJAX_HOSTS.map(ajaxProvider),
-    ...mk(IG_ENDPOINTS, (n, t) => genericIg(n, t)),
-    ...envList('IG_APIS').map((t, i) => genericIg(`custom-ig-${i + 1}`, t))
-  ];
-}
-
-const REGISTRY = {
-  ytAudio: buildAudio(),
-  ytVideo: buildVideo(),
-  instagram: buildInstagram()
-};
-
-const bind = (label, list, url) => list.map((p) => ({ name: p.name, run: () => p.run(url) }));
-
-/** -> { download, title, thumbnail? }  (throws if all fail) */
-async function ytAudio(url) {
-  const { provider, value } = await hedged('ytAudio', bind('ytAudio', REGISTRY.ytAudio, url));
-  console.log(`[ytAudio] OK via ${provider}`);
-  return { ...value, provider };
-}
-async function ytVideo(url) {
-  const { provider, value } = await hedged('ytVideo', bind('ytVideo', REGISTRY.ytVideo, url));
-  console.log(`[ytVideo] OK via ${provider}`);
-  return { ...value, provider };
-}
-/** -> { data:[{url,type?}], title? } */
-async function instagram(url) {
-  const { provider, value } = await hedged('instagram', bind('instagram', REGISTRY.instagram, url));
-  console.log(`[instagram] OK via ${provider}`);
-  return { ...value, provider };
-}
-
-module.exports = { btchYt, ytAudio, ytVideo, instagram, guarded, hedged, status, reset, isOpen, REGISTRY, ytId, pickUrl, collectUrls, parseAjaxHtml, savetubeDecrypt };
+    ...envList('YT_VIDEO_APIS').map((t, i) => generi
