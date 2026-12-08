@@ -86,6 +86,7 @@ module.exports = {
       
       // List of API methods to try
       const apiMethods = [
+        { name: 'Btch', method: () => APIs.btchYtAudio(video.url) }, // primary
         { name: 'Knight', method: () => APIs.getKnightAudio(video.url) },
         { name: 'Multi', method: () => APIs.ytAudioMulti(video.url) }, // savetube / ymcdn / community APIs (breaker + hedged)
         { name: 'EliteProTech', method: () => APIs.getEliteProTechDownloadByUrl(video.url) },

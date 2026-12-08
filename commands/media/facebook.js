@@ -67,22 +67,7 @@ module.exports = {
       });
       
       try {
-        // Knight API first; fall back to @bochilteam/scraper-facebook
-        try {
-          const k = await APIs.getKnightMedia('facebook', url);
-          const kv = k.media.find(m => m.type !== 'image') || k.media[0];
-          const kCaption = `*DOWNLOADED BY ${config.botName.toUpperCase()}*`;
-          try {
-            await sock.sendMessage(extra.from, { video: { url: kv.url }, mimetype: 'video/mp4', caption: kCaption }, { quoted: msg });
-          } catch (sendErr) {
-            const r = await axios.get(kv.url, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: 100 * 1024 * 1024 });
-            await sock.sendMessage(extra.from, { video: Buffer.from(r.data), mimetype: 'video/mp4', caption: kCaption }, { quoted: msg });
-          }
-          return;
-        } catch (knightErr) {
-          console.log('Knight facebook failed, falling back to scraper:', knightErr.message);
-        }
-        // btch fbdown (HD first)
+        // Primary: btch fbdown (HD first)
         try {
           const b = await APIs.btch.fbdown(url);
           const bUrl = b.status && (b.HD || b.Normal_video);
@@ -97,8 +82,24 @@ module.exports = {
             return;
           }
         } catch (btchErr) {
-          console.log('btch fbdown failed, falling back to scraper:', btchErr.message);
+          console.log('btch fbdown failed, falling back to Knight:', btchErr.message);
         }
+        // Fallback 1: Knight API
+        try {
+          const k = await APIs.getKnightMedia('facebook', url);
+          const kv = k.media.find(m => m.type !== 'image') || k.media[0];
+          const kCaption = `*DOWNLOADED BY ${config.botName.toUpperCase()}*`;
+          try {
+            await sock.sendMessage(extra.from, { video: { url: kv.url }, mimetype: 'video/mp4', caption: kCaption }, { quoted: msg });
+          } catch (sendErr) {
+            const r = await axios.get(kv.url, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: 100 * 1024 * 1024 });
+            await sock.sendMessage(extra.from, { video: Buffer.from(r.data), mimetype: 'video/mp4', caption: kCaption }, { quoted: msg });
+          }
+          return;
+        } catch (knightErr) {
+          console.log('Knight facebook failed, falling back to scraper:', knightErr.message);
+        }
+        // Fallback 2: @bochilteam/scraper-facebook
         const data = await facebookdl(url);
         
         if (!data || !data.video || !Array.isArray(data.video) || data.video.length === 0) {

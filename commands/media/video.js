@@ -77,9 +77,16 @@ module.exports = {
       // Get video: try EliteProTech first, then RuhendScraper, then Yupra, then Okatsu fallback
       let videoData;
       try {
-        videoData = await APIs.getKnightVideo(videoUrl);
-      } catch (e0) {
-        console.log('[VIDEO] Knight failed:', e0?.message);
+        videoData = await APIs.btchYtVideo(videoUrl); // btch primary
+      } catch (eB) {
+        console.log('[VIDEO] btch failed:', eB?.message);
+      }
+      if (!videoData || !videoData.download) {
+        try {
+          videoData = await APIs.getKnightVideo(videoUrl);
+        } catch (e0) {
+          console.log('[VIDEO] Knight failed:', e0?.message);
+        }
       }
       if (!videoData || !videoData.download) {
         try {

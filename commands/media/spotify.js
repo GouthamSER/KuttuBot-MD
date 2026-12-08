@@ -22,6 +22,11 @@ const og = (html, prop) => {
 // og:title = track name; og:description = "Artist · Song · 2020" (artist first)
 async function getTrackMeta(trackId) {
   const url = `https://open.spotify.com/track/${trackId}`;
+  try { // btch backend first
+    const r = await require('../../utils/btch').btch.spotify(url);
+    const d = r.status && r.result;
+    if (d?.title || d?.name) return { title: d.title || d.name, artist: d.artist || d.artists || '', image: d.thumbnail || d.cover || d.image || '' };
+  } catch (e) { /* try next source */ }
   try {
     const { data } = await axios.get(url, { timeout: 15000, headers: { 'User-Agent': UA, 'Accept-Language': 'en-US,en;q=0.9' } });
     const html = String(data);
@@ -40,11 +45,6 @@ async function getTrackMeta(trackId) {
     if (data?.title) return { title: data.title, artist: '', image: data.thumbnail_url || '' };
   } catch (e) { /* none */ }
 
-  try { // btch backend as last resort
-    const r = await require('../../utils/btch').btch.spotify(url);
-    const d = r.status && r.result;
-    if (d?.title || d?.name) return { title: d.title || d.name, artist: d.artist || d.artists || '', image: d.thumbnail || d.cover || d.image || '' };
-  } catch (e) { /* none */ }
   return null;
 }
 
