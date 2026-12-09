@@ -430,7 +430,7 @@ function buildAudio() {
     { name: 'savetube-mp3', run: (u) => savetube(u, 'mp3') },
     { name: 'ymcdn-mp3', run: (u) => ymcdn(u, 'mp3') },
     ...mk(YT_AUDIO_ENDPOINTS, genericYt, 'audio'),
-    ...envList('YT_AUDIO_APIS').map((t, i) => genericYt(`custom-audio-${i + 1}`, t, 'audio'))
+    ...envList('YT_AUDIO_APIS').map((t, i) => genericYt('custom-audio-' + (i + 1), t, 'audio'))
   ];
 }
 function buildVideo() {
@@ -439,4 +439,4 @@ function buildVideo() {
     { name: 'savetube-mp4', run: (u) => savetube(u, VIDEO_QUALITY) },
     { name: 'ymcdn-mp4', run: (u) => ymcdn(u, 'mp4') },
     ...mk(YT_VIDEO_ENDPOINTS, genericYt, 'video'),
-    ...envList('YT_VIDEO_APIS').map((t, i) => generi
+    ...envList('YT_VIDEO_APIS').map((t, i) => gene
