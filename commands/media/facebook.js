@@ -67,7 +67,24 @@ module.exports = {
       });
       
       try {
-        // Primary: btch fbdown (HD first)
+        // Primary: apisamra
+        try {
+          const sm = await require('../../utils/providers').samraMedia('facebook', url);
+          const sv = sm.data.find(m => m.type !== 'image' && m.type !== 'audio') || sm.data[0];
+          if (sv && /^https?:/.test(sv.url)) {
+            const sCaption = `*DOWNLOADED BY ${config.botName.toUpperCase()}*`;
+            try {
+              await sock.sendMessage(extra.from, { video: { url: sv.url }, mimetype: 'video/mp4', caption: sCaption }, { quoted: msg });
+            } catch (sendErr) {
+              const r = await axios.get(sv.url, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: 100 * 1024 * 1024 });
+              await sock.sendMessage(extra.from, { video: Buffer.from(r.data), mimetype: 'video/mp4', caption: sCaption }, { quoted: msg });
+            }
+            return;
+          }
+        } catch (samraErr) {
+          console.log('samra facebook failed, falling back to btch:', samraErr.message);
+        }
+        // Fallback: btch fbdown (HD first)
         try {
           const b = await APIs.btch.fbdown(url);
           const bUrl = b.status && (b.HD || b.Normal_video);
