@@ -276,7 +276,7 @@ const APIs = {
     }
   },
 
-  // Drop-in for ruhend igdl(): btch (primary) -> Knight -> multi-provider -> ruhend. Returns { data:[{url,type}] }
+  // Drop-in for ruhend igdl(): samra (primary) -> btch -> Knight -> multi-provider -> ruhend. Returns { data:[{url,type}] }
   // Every provider's output is filtered: snapsave-based scrapers sometimes return junk like
   // "https://snapsave.app&dl=1" (no real media host) -> ENOTFOUND.
   // Throws Error with .code = 'RATE_LIMIT' | 'TIMEOUT' | 'NO_MEDIA'.
@@ -303,7 +303,18 @@ const APIs = {
       if (/timeout|ETIMEDOUT|ECONNABORTED/i.test(msg)) timedOut = true;
     };
 
-    // 1) btch igdl (primary)
+    // 0) apisamra (primary)
+    try {
+      const r = await providers.samraMedia('instagram', url);
+      const data = clean(r.data);
+      if (data.length) return { data, title: r.title };
+      console.log('samra instagram returned no valid media');
+    } catch (e) {
+      note(e);
+      console.log('samra instagram failed:', e.message);
+    }
+
+    // 1) btch igdl
     try {
       const b = await btch.igdl(url);
       const data = b.status ? clean((b.result || []).filter((x) => x.url).map((x) => ({ url: x.url }))) : [];

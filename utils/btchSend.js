@@ -6,7 +6,8 @@
 const axios = require('axios');
 const config = require('../config');
 const { btch } = require('./btch');
-const { collectUrls } = require('./providers');
+const providers = require('./providers');
+const { collectUrls } = providers;
 const APIs = require('./api');
 
 // btch endpoint -> Knight service name (only platforms Knight supports)
@@ -107,8 +108,19 @@ function makeBtchCommand(o) {
       await extra.react('⏳');
       try {
         // Source order: btch endpoint (primary) -> btch aio -> Knight (if platform supported) -> give up
-        const sources = [{ name: `btch-${o.endpoint}`, run: () => btch[o.endpoint](url) }];
-        if (o.endpoint !== 'aio') sources.push({ name: 'btch-aio', run: () => btch.aio(url) });
+        // Source order: apisamra (if platform supported) -> btch endpoint -> btch aio -> Knight
+        const sources = [];
+        if (o.samra) {
+          sources.push({
+            name: `samra-${o.samra}`,
+            run: async () => {
+              const k = await providers.samraMedia(o.samra, url);
+              return { status: true, title: k.title, media: k.data.map((m) => m.url) };
+            }
+          });
+        }
+        if (btch[o.endpoint]) sources.push({ name: `btch-${o.endpoint}`, run: () => btch[o.endpoint](url) });
+        if (o.endpoint !== 'aio' && btch.aio && !o.samraOnly) sources.push({ name: 'btch-aio', run: () => btch.aio(url) });
         if (KNIGHT_SERVICES[o.endpoint]) {
           sources.push({
             name: 'knight',

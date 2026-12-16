@@ -419,6 +419,84 @@ function ajaxProvider(h) {
   };
 }
 
+
+// ---------------------------------------------------------------------------
+// apisamra.store - PRIMARY for every service it supports. Pattern: GET {base}/{service}/info?url=
+// Services: youtube drive terabox instagram dailymotion snapchat mega facebook mediafire
+// Response schema is not documented, so media is found by walking the JSON.
+// Override host with SAMRA_BASE env.
+// ---------------------------------------------------------------------------
+const SAMRA_BASE = () => String(process.env.SAMRA_BASE || 'https://apisamra.store').replace(/\/+$/, '');
+const URL_KEYS = ['url', 'link', 'download', 'downloadUrl', 'download_url', 'dl', 'src', 'stream', 'streamUrl', 'stream_url', 'direct', 'directLink', 'direct_link'];
+const A_HINT = /audio|mp3|m4a|aac|opus|ogg|wav/i;
+const V_HINT = /video|mp4|webm|mkv|mov/i;
+
+async function samraGet(service, url, timeout = 30000) {
+  const res = await axios.get(`${SAMRA_BASE()}/${service}/info`, {
+    params: { url },
+    timeout,
+    headers: { 'User-Agent': UA, Accept: 'application/json,*/*' }
+  });
+  const j = res.data;
+  if (j == null || typeof j === 'string' && !j.trim()) throw apiError(null, `samra ${service}: empty response`);
+  if (typeof j === 'object' && (j.status === false || j.success === false || j.ok === false || (j.error && !j.data && !j.result))) throw apiError(j, `samra ${service}: error`);
+  return j;
+}
+
+/** every media candidate in the JSON: { url, hint } where hint = text describing it (key, mime, ext, quality, type) */
+function samraCandidates(node, hint = '', out = [], depth = 0, allowImg = false) {
+  if (node == null || depth > 7) return out;
+  if (typeof node === 'string') {
+    if (/^https?:\/\//i.test(node) && (allowImg || !IMG_EXT.test(node))) out.push({ url: node, hint });
+    return out;
+  }
+  if (Array.isArray(node)) { node.forEach((x) => samraCandidates(x, hint, out, depth + 1, allowImg)); return out; }
+  if (typeof node === 'object') {
+    const own = ['type', 'mime', 'mimeType', 'mime_type', 'ext', 'extension', 'format', 'quality', 'label', 'kind']
+      .map((k) => (typeof node[k] === 'string' || typeof node[k] === 'number' ? node[k] : '')).join(' ');
+    for (const k of Object.keys(node)) {
+      if (BAD_KEY.test(k) && !URL_KEYS.includes(k)) continue;
+      samraCandidates(node[k], `${hint} ${k} ${own}`, out, depth + 1, allowImg);
+    }
+  }
+  return out;
+}
+
+const samraTitle = (j) => pickTitle(j) || j?.result?.name || j?.data?.name || j?.name || j?.filename || j?.result?.filename || j?.data?.filename || '';
+const samraThumb = (j) => j?.thumbnail || j?.thumb || j?.result?.thumbnail || j?.data?.thumbnail || '';
+
+/** YouTube: kind = mp3 | mp4 -> { download, title, thumbnail } */
+async function samraYt(url, kind) {
+  const j = await samraGet('youtube', url);
+  const c = [...new Map(samraCandidates(j).map((x) => [x.url, x])).values()];
+  const audio = c.filter((x) => A_HINT.test(x.hint) && !V_HINT.test(x.hint.replace(/audio\S*/gi, '')));
+  const video = c.filter((x) => V_HINT.test(x.hint) && !A_HINT.test(x.hint.replace(/video\S*/gi, '')));
+  const q = (x) => { const m = x.hint.match(/(\d{3,4})\s*p?/); return m ? parseInt(m[1], 10) : 0; };
+  // video: best quality not above VIDEO_QUALITY->720 cap (WhatsApp friendly), else lowest available
+  const cap = Math.max(parseInt(VIDEO_QUALITY, 10) || 360, 720);
+  const vSorted = [...video].sort((a, b) => q(b) - q(a));
+  const vPick = vSorted.find((x) => q(x) && q(x) <= cap) || vSorted[vSorted.length - 1];
+  const link = kind === 'mp3' ? (audio[0] || vPick || c[0])?.url : (vPick || c[0])?.url;
+  if (!link) throw apiError(j, 'samra youtube: no media url');
+  return { download: link, title: samraTitle(j), thumbnail: samraThumb(j), converted: kind === 'mp3' && !audio.length };
+}
+
+/** any other service -> { data:[{url,type}], title, thumbnail } (urls de-duplicated) */
+async function samraMedia(service, url) {
+  const j = await samraGet(service, url);
+  const seen = new Set();
+  const data = [];
+  for (const x of samraCandidates(j, '', [], 0, true)) {
+    if (seen.has(x.url)) continue;
+    seen.add(x.url);
+    const type = A_HINT.test(x.hint) && !V_HINT.test(x.hint) ? 'audio' : V_HINT.test(x.hint) || /\.(mp4|mov|webm|mkv)(\?|$)/i.test(x.url) ? 'video' : undefined;
+    if (/\.(jpe?g|png|webp|gif)(\?|$)/i.test(x.url) && !/image|photo|picture|jpg|jpeg|png/i.test(x.hint)) continue; // thumbnails
+    data.push({ url: x.url, type: type || (/\.(jpe?g|png|webp|gif)(\?|$)/i.test(x.url) ? 'image' : undefined) });
+  }
+  if (!data.length) throw apiError(j, `samra ${service}: no media url`);
+  return { data, title: samraTitle(j), thumbnail: samraThumb(j) };
+}
+
 // ---------------------------------------------------------------------------
 // Public registries (also used by `.apitest`)
 // ---------------------------------------------------------------------------
@@ -426,7 +504,8 @@ const mk = (list, fn, kind) => list.map(([name, tpl]) => fn(name, tpl, kind));
 
 function buildAudio() {
   return [
-    { name: 'btch-yt-mp3', run: async (u) => btchYt(u, 'mp3') }, // primary
+    { name: 'samra-yt-mp3', run: (u) => samraYt(u, 'mp3') }, // primary
+    { name: 'btch-yt-mp3', run: async (u) => btchYt(u, 'mp3') },
     { name: 'savetube-mp3', run: (u) => savetube(u, 'mp3') },
     { name: 'ymcdn-mp3', run: (u) => ymcdn(u, 'mp3') },
     ...mk(YT_AUDIO_ENDPOINTS, genericYt, 'audio'),
@@ -435,8 +514,34 @@ function buildAudio() {
 }
 function buildVideo() {
   return [
-    { name: 'btch-yt-mp4', run: async (u) => btchYt(u, 'mp4') }, // primary
+    { name: 'samra-yt-mp4', run: (u) => samraYt(u, 'mp4') }, // primary
+    { name: 'btch-yt-mp4', run: async (u) => btchYt(u, 'mp4') },
     { name: 'savetube-mp4', run: (u) => savetube(u, VIDEO_QUALITY) },
     { name: 'ymcdn-mp4', run: (u) => ymcdn(u, 'mp4') },
     ...mk(YT_VIDEO_ENDPOINTS, genericYt, 'video'),
-    ...envList('YT_VIDEO_APIS').map((t, i) => gene
+...envList('YT_VIDEO_APIS').map((t, i) => genericYt('custom-video-' + (i + 1), t, 'video'))
+  ];
+}
+function buildInstagram() {
+  return [
+    { name: 'samra-ig', run: (u) => samraMedia('instagram', u) }, // primary
+    ...AJAX_HOSTS.map(ajaxProvider),
+    ...mk(IG_ENDPOINTS, genericIg),
+    ...envList('IG_APIS').map((t, i) => genericIg('custom-ig-' + (i + 1), t))
+  ];
+}
+
+const REGISTRY = { ytAudio: buildAudio(), ytVideo: buildVideo(), instagram: buildInstagram() };
+
+const ytAudio = async (url) => (await hedged('ytAudio', REGISTRY.ytAudio.map((p) => ({ name: p.name, run: () => p.run(url) })))).value;
+const ytVideo = async (url) => (await hedged('ytVideo', REGISTRY.ytVideo.map((p) => ({ name: p.name, run: () => p.run(url) })))).value;
+const instagram = async (url) => (await hedged('instagram', REGISTRY.instagram.map((p) => ({ name: p.name, run: () => p.run(url) })))).value;
+
+module.exports = {
+  guarded, hedged, status, reset, isOpen,
+  btchYt, savetube, ymcdn,
+  samraGet, samraYt, samraMedia,
+  ytAudio, ytVideo, instagram,
+  REGISTRY,
+  pickUrl, collectUrls, findByKey, pickTitle
+};
