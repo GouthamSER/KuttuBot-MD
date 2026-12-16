@@ -77,7 +77,7 @@ module.exports = {
               await sock.sendMessage(extra.from, { video: { url: sv.url }, mimetype: 'video/mp4', caption: sCaption }, { quoted: msg });
             } catch (sendErr) {
               const r = await axios.get(sv.url, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: 100 * 1024 * 1024 });
-              await sock.sendMessage(extra.from, { video: Buffer.from(r.data), mimetype: 'video/mp4', caption: sCaption }, { quoted: msg });
+              await sock.sendMessage(extra.from, { video: r.data, mimetype: 'video/mp4', caption: sCaption }, { quoted: msg });
             }
             return;
           }
@@ -94,7 +94,7 @@ module.exports = {
               await sock.sendMessage(extra.from, { video: { url: bUrl }, mimetype: 'video/mp4', caption: bCaption }, { quoted: msg });
             } catch (sendErr) {
               const r = await axios.get(bUrl, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: 100 * 1024 * 1024 });
-              await sock.sendMessage(extra.from, { video: Buffer.from(r.data), mimetype: 'video/mp4', caption: bCaption }, { quoted: msg });
+              await sock.sendMessage(extra.from, { video: r.data, mimetype: 'video/mp4', caption: bCaption }, { quoted: msg });
             }
             return;
           }
@@ -110,7 +110,7 @@ module.exports = {
             await sock.sendMessage(extra.from, { video: { url: kv.url }, mimetype: 'video/mp4', caption: kCaption }, { quoted: msg });
           } catch (sendErr) {
             const r = await axios.get(kv.url, { responseType: 'arraybuffer', timeout: 120000, maxContentLength: 100 * 1024 * 1024 });
-            await sock.sendMessage(extra.from, { video: Buffer.from(r.data), mimetype: 'video/mp4', caption: kCaption }, { quoted: msg });
+            await sock.sendMessage(extra.from, { video: r.data, mimetype: 'video/mp4', caption: kCaption }, { quoted: msg });
           }
           return;
         } catch (knightErr) {

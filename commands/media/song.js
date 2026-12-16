@@ -7,7 +7,6 @@ const fs = require('fs');
 const path = require('path');
 const axios = require('axios');
 const APIs = require('../../utils/api');
-const { toAudio } = require('../../utils/converter');
 
 const AXIOS_DEFAULTS = {
   timeout: 60000,
@@ -79,193 +78,107 @@ module.exports = {
         console.log('Song preview failed:', previewErr.message);
       }
       
-      // Try multiple APIs with fallback chain
+      // Try multiple APIs with fallback chain. Audio is STREAMED to a temp file (hard size cap),
+      // never held as a Buffer: whole-file buffers + ffmpeg + Baileys copies caused OOM kills (exit 137).
+      const MAX_AUDIO_BYTES = parseInt(process.env.SONG_MAX_MB || '40', 10) * 1024 * 1024;
+      const { pipeline } = require('stream/promises');
+      const { spawn } = require('child_process');
+      const tempDir = path.join(process.cwd(), 'temp');
+      fs.mkdirSync(tempDir, { recursive: true });
+      const base = path.join(tempDir, `song_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`);
+      const rawFile = `${base}.raw`;
+      const outFile = `${base}.mp3`;
+      const cleanupFiles = () => { for (const f of [rawFile, outFile]) fs.promises.unlink(f).catch(() => {}); };
+
+      const downloadToFile = async (audioUrl) => {
+        const res = await axios.get(audioUrl, {
+          responseType: 'stream',
+          timeout: 90000,
+          maxRedirects: 5,
+          validateStatus: s => s >= 200 && s < 400,
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            'Accept': '*/*',
+            'Accept-Encoding': 'identity',
+            'Referer': 'https://savetube.me/'
+          }
+        });
+        const declared = parseInt(res.headers['content-length'] || '0', 10);
+        if (declared > MAX_AUDIO_BYTES) { res.data.destroy(); throw new Error(`file too large: ${(declared / 1048576).toFixed(1)}MB`); }
+        let received = 0;
+        res.data.on('data', (c) => {
+          received += c.length;
+          if (received > MAX_AUDIO_BYTES) res.data.destroy(new Error('file too large'));
+        });
+        await pipeline(res.data, fs.createWriteStream(rawFile));
+        if (fs.statSync(rawFile).size < 1024) throw new Error('empty download');
+      };
+
       let audioData;
-      let audioBuffer;
       let downloadSuccess = false;
-      
-      // List of API methods to try
       const apiMethods = [
-        { name: 'Btch', method: () => APIs.btchYtAudio(video.url) }, // primary
+        { name: 'Btch', method: () => APIs.btchYtAudio(video.url) },
         { name: 'Knight', method: () => APIs.getKnightAudio(video.url) },
-        { name: 'Multi', method: () => APIs.ytAudioMulti(video.url) }, // savetube / ymcdn / community APIs (breaker + hedged)
+        { name: 'Multi', method: () => APIs.ytAudioMulti(video.url) },
         { name: 'EliteProTech', method: () => APIs.getEliteProTechDownloadByUrl(video.url) },
         { name: 'RuhendScraper', method: () => APIs.getRuhendDownloadByUrl(video.url) },
         { name: 'Yupra', method: () => APIs.getYupraDownloadByUrl(video.url) },
         { name: 'Okatsu', method: () => APIs.getOkatsuDownloadByUrl(video.url) },
         { name: 'Izumi', method: () => APIs.getIzumiDownloadByUrl(video.url) }
       ];
-      
-      // Try each API until we successfully download audio
       for (const apiMethod of apiMethods) {
         try {
           audioData = await apiMethod.method();
-          const audioUrl = audioData.download || audioData.dl || audioData.url;
-          
-          if (!audioUrl) {
-            console.log(`${apiMethod.name} returned no download URL, trying next API...`);
-            continue; // Try next API
-          }
-          
-          // Try to download the audio file - arraybuffer first
-          try {
-            const audioResponse = await axios.get(audioUrl, {
-              responseType: 'arraybuffer',
-              timeout: 90000,
-              maxContentLength: Infinity,
-              maxBodyLength: Infinity,
-              decompress: true,
-              validateStatus: s => s >= 200 && s < 400,
-              headers: {
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                'Accept': '*/*',
-                'Accept-Encoding': 'identity',
-                'Referer': 'https://savetube.me/'
-              }
-            });
-            audioBuffer = Buffer.from(audioResponse.data);
-            
-            // Validate buffer
-            if (audioBuffer && audioBuffer.length > 0) {
-              downloadSuccess = true;
-              break; // Success! Exit the loop
-            }
-          } catch (downloadErr) {
-            // Check if it's a 451 error or other client/server error
-            const statusCode = downloadErr.response?.status || downloadErr.status;
-            if (statusCode === 451) {
-              console.log(`Download blocked (451) from ${apiMethod.name}, trying next API...`);
-              continue; // Try next API
-            }
-            
-            // Try stream mode as fallback for this URL
-            try {
-              const audioResponse = await axios.get(audioUrl, {
-                responseType: 'stream',
-                timeout: 90000,
-                maxContentLength: Infinity,
-                maxBodyLength: Infinity,
-                validateStatus: s => s >= 200 && s < 400,
-                headers: {
-                  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-                  'Accept': '*/*',
-                  'Accept-Encoding': 'identity',
-                  'Referer': 'https://savetube.me/'
-                }
-              });
-              const chunks = [];
-              await new Promise((resolve, reject) => {
-                audioResponse.data.on('data', c => chunks.push(c));
-                audioResponse.data.on('end', resolve);
-                audioResponse.data.on('error', reject);
-              });
-              audioBuffer = Buffer.concat(chunks);
-              
-              if (audioBuffer && audioBuffer.length > 0) {
-                downloadSuccess = true;
-                break; // Success! Exit the loop
-              }
-            } catch (streamErr) {
-              // Stream mode also failed, try next API
-              const streamStatusCode = streamErr.response?.status || streamErr.status;
-              if (streamStatusCode === 451) {
-                console.log(`Stream download blocked (451) from ${apiMethod.name}, trying next API...`);
-              } else {
-                console.log(`Stream download failed from ${apiMethod.name}:`, streamErr.message);
-              }
-              continue; // Try next API
-            }
-          }
+          const audioUrl = audioData && (audioData.download || audioData.dl || audioData.url);
+          if (!audioUrl) { console.log(`${apiMethod.name} returned no download URL, trying next API...`); continue; }
+          await downloadToFile(audioUrl);
+          downloadSuccess = true;
+          break;
         } catch (apiErr) {
-          // API call failed, try next API
-          console.log(`${apiMethod.name} API failed:`, apiErr.message);
-          continue;
+          const code = apiErr.response?.status || apiErr.status;
+          console.log(`${apiMethod.name} failed${code ? ` (${code})` : ''}: ${apiErr.message}`);
+          fs.promises.unlink(rawFile).catch(() => {});
         }
       }
-      
-      // If all APIs failed, throw error
-      if (!downloadSuccess || !audioBuffer) {
-        throw new Error('All download sources failed. Download servers are busy or the video is unavailable.');
-      }
+      if (!downloadSuccess) throw new Error('All download sources failed. Download servers are busy or the video is unavailable.');
 
-      // Validate buffer
-      if (!audioBuffer || audioBuffer.length === 0) {
-        throw new Error('Downloaded audio buffer is empty');
-      }
+      // Detect container from first bytes (read 12 bytes only)
+      const fd = fs.openSync(rawFile, 'r');
+      const head = Buffer.alloc(12);
+      fs.readSync(fd, head, 0, 12, 0);
+      fs.closeSync(fd);
+      const isMp3 = head.toString('ascii', 0, 3) === 'ID3' || (head[0] === 0xFF && (head[1] & 0xE0) === 0xE0);
 
-      // Detect actual file format from signature
-      const firstBytes = audioBuffer.slice(0, 12);
-      const hexSignature = firstBytes.toString('hex');
-      const asciiSignature = firstBytes.toString('ascii', 4, 8);
-
-      let actualMimetype = 'audio/mpeg';
-      let fileExtension = 'mp3';
-      let detectedFormat = 'unknown';
-
-      // Check for MP4/M4A (ftyp box)
-      if (asciiSignature === 'ftyp' || hexSignature.startsWith('000000')) {
-        // Check if it's M4A (audio/mp4)
-        const ftypBox = audioBuffer.slice(4, 8).toString('ascii');
-        if (ftypBox === 'ftyp') {
-          detectedFormat = 'M4A/MP4';
-          actualMimetype = 'audio/mp4';
-          fileExtension = 'm4a';
-        }
-      }
-      // Check for MP3 (ID3 tag or MPEG frame sync)
-      else if (audioBuffer.toString('ascii', 0, 3) === 'ID3' || 
-               (audioBuffer[0] === 0xFF && (audioBuffer[1] & 0xE0) === 0xE0)) {
-        detectedFormat = 'MP3';
-        actualMimetype = 'audio/mpeg';
-        fileExtension = 'mp3';
-      }
-      // Check for OGG/Opus
-      else if (audioBuffer.toString('ascii', 0, 4) === 'OggS') {
-        detectedFormat = 'OGG/Opus';
-        actualMimetype = 'audio/ogg; codecs=opus';
-        fileExtension = 'ogg';
-      }
-      // Check for WAV
-      else if (audioBuffer.toString('ascii', 0, 4) === 'RIFF') {
-        detectedFormat = 'WAV';
-        actualMimetype = 'audio/wav';
-        fileExtension = 'wav';
-      }
-      else {
-        // Default to M4A since that's what the signature often suggests
-        actualMimetype = 'audio/mp4';
-        fileExtension = 'm4a';
-        detectedFormat = 'Unknown (defaulting to M4A)';
-      }
-
-      // Convert to MP3 if not already MP3
-      let finalBuffer = audioBuffer;
+      let sendFile = rawFile;
       let finalMimetype = 'audio/mpeg';
       let finalExtension = 'mp3';
-
-      if (fileExtension !== 'mp3') {
+      if (!isMp3) {
+        // file -> file with ffmpeg: no audio data enters the Node heap
         try {
-          finalBuffer = await toAudio(audioBuffer, fileExtension);
-          if (!finalBuffer || finalBuffer.length === 0) {
-            throw new Error('Conversion returned empty buffer');
-          }
-          finalMimetype = 'audio/mpeg';
-          finalExtension = 'mp3';
+          await new Promise((resolve, reject) => {
+            const ff = spawn(require('../../utils/ffmpeg'), ['-y', '-i', rawFile, '-vn', '-ac', '2', '-b:a', '128k', '-ar', '44100', '-f', 'mp3', outFile]);
+            ff.on('error', reject);
+            ff.on('close', (code) => (code === 0 ? resolve() : reject(new Error(`ffmpeg exited with code ${code}`))));
+          });
+          fs.promises.unlink(rawFile).catch(() => {});
+          sendFile = outFile;
         } catch (convErr) {
-          console.warn(`Failed to convert ${detectedFormat} to MP3: ${convErr.message}. Sending original audio format.`);
-          finalBuffer = audioBuffer;
-          finalMimetype = actualMimetype;
-          finalExtension = fileExtension;
+          console.warn(`Failed to convert to MP3: ${convErr.message}. Sending original audio.`);
+          finalMimetype = 'audio/mp4';
+          finalExtension = 'm4a';
         }
       }
 
-      // Send buffer as MP3
-      await sock.sendMessage(chatId, {
-        audio: finalBuffer,
-        mimetype: finalMimetype,
-        fileName: `${(audioData.title || video.title || 'song').replace(/[^\w\s-]/g, '')}.${finalExtension}`,
-        ptt: false
-      }, { quoted: msg });
+      try {
+        await sock.sendMessage(chatId, {
+          audio: { url: sendFile },
+          mimetype: finalMimetype,
+          fileName: `${(audioData.title || video.title || 'song').replace(/[^\w\s-]/g, '')}.${finalExtension}`,
+          ptt: false
+        }, { quoted: msg });
+      } finally {
+        cleanupFiles();
+      }
 
       // Cleanup: Delete temp files created during conversion
       try {

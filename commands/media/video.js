@@ -129,12 +129,13 @@ module.exports = {
         const vidRes = await axios.get(videoData.download, {
           responseType: 'arraybuffer',
           timeout: 120000,
+          maxContentLength: 64 * 1024 * 1024,
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
           }
         });
         await sock.sendMessage(chatId, {
-          video: Buffer.from(vidRes.data),
+          video: vidRes.data,
           mimetype: 'video/mp4',
           fileName,
           caption
