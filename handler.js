@@ -138,8 +138,8 @@ const isOwner = (sender) => {
 };
 
 const isMod = (sender) => {
-  const number = sender.split('@')[0];
-  return database.isModerator(number);
+  const number = normalizeJid(sender);
+  return number ? database.isModerator(number) : false;
 };
 
 // LID mapping cache
@@ -385,17 +385,22 @@ const handleMessage = async (sock, msg) => {
       return; // Silently ignore system messages
     }
     
+    // Reload live config so .mode / .setprefix / .autoreact take effect immediately
+    let liveConfig = config;
+    try {
+      delete require.cache[require.resolve('./config')];
+      liveConfig = require('./config');
+    } catch (e) {
+      liveConfig = config;
+    }
+
     // Auto-React System
     try {
-      // Clear cache to get fresh config values
-      delete require.cache[require.resolve('./config')];
-      const config = require('./config');
-
       // Skip auto-react in blocked groups
       const isGroupChat = from && from.endsWith('@g.us');
       if (isGroupChat && database.isGroupBlocked(from)) {
         // Silently skip auto-react in blocked groups
-      } else if (config.autoReact && msg.message && !msg.key.fromMe) {
+      } else if (liveConfig.autoReact && msg.message && !msg.key.fromMe) {
         const content = msg.message.ephemeralMessage?.message || msg.message;
         const text =
           content.conversation ||
@@ -405,10 +410,10 @@ const handleMessage = async (sock, msg) => {
         const jid = msg.key.remoteJid;
         const emojis = ['❤️','🔥','👌','💀','😁','✨','👍','🤨','😎','😂','🤝','💫'];
         
-        const mode = config.autoReactMode || 'bot';
+        const mode = liveConfig.autoReactMode || 'bot';
 
         if (mode === 'bot') {
-          const prefixList = ['.', '/', '#'];
+          const prefixList = [liveConfig.prefix, '.', '/', '#'];
           if (prefixList.includes(text?.trim()[0])) {
             await sock.sendMessage(jid, {
               react: { text: '⏳', key: msg.key }
@@ -603,7 +608,7 @@ const handleMessage = async (sock, msg) => {
         
         if (totalMentions >= 3) {
           try {
-            const participants = groupMetadata.participants || [];
+            const participants = groupMetadata?.participants || [];
             const mentionThreshold = Math.max(3, Math.ceil(participants.length * 0.5));
             const hasManyNumericMentions = numericMentionCount >= 10 ||
               (numericMentionCount >= 5 && numericMentionCount >= mentionThreshold);
@@ -656,20 +661,6 @@ const handleMessage = async (sock, msg) => {
       }
     }
     
-    // Anti-group mention protection (check BEFORE prefix check, as these are non-command messages)
-    if (isGroup) {
-      // Debug logging to confirm we're trying to call the handler
-      const groupSettings = database.getGroupSettings(from);
-      if (groupSettings.antigroupmention) {
-        // Debug log removed
-      }
-      try {
-        await handleAntigroupmention(sock, msg, groupMetadata);
-      } catch (error) {
-        console.error('Error in antigroupmention handler:', error);
-      }
-    }
-    
     // AutoSticker feature - convert images/videos to stickers automatically
     if (isGroup) { // Process all messages in groups (including bot's own messages)
       const groupSettings = database.getGroupSettings(from);
@@ -679,7 +670,7 @@ const handleMessage = async (sock, msg) => {
         // Only process if it's an image or video (not documents)
         if (mediaMessage) {
           // Skip if message has a command prefix (let command handle it)
-          if (!body.startsWith(config.prefix)) {
+          if (!body.startsWith(liveConfig.prefix)) {
             try {
               // Import sticker command logic
               const stickerCmd = commands.get('sticker');
@@ -768,10 +759,10 @@ const handleMessage = async (sock, msg) => {
     
     
     // Check if message starts with prefix
-    if (!body.startsWith(config.prefix)) return;
+    if (!body.startsWith(liveConfig.prefix)) return;
     
     // Parse command
-    const args = body.slice(config.prefix.length).trim().split(/\s+/);
+    const args = body.slice(liveConfig.prefix.length).trim().split(/\s+/);
     const commandName = args.shift().toLowerCase();
     
     // Get command
@@ -779,7 +770,7 @@ const handleMessage = async (sock, msg) => {
     if (!command) return;
     
     // Check self mode (private mode) - only owner can use commands
-    if (config.selfMode && !isOwner(sender)) {
+    if (liveConfig.selfMode && !isOwner(sender)) {
       return;
     }
     
@@ -822,6 +813,7 @@ const handleMessage = async (sock, msg) => {
     await command.execute(sock, msg, args, {
       from,
       sender,
+      prefix: liveConfig.prefix,
       isGroup,
       groupMetadata,
       isOwner: isOwner(sender),

@@ -1,0 +1,486 @@
+/**
+ * Multi-provider downloader layer (YouTube audio/video, Instagram).
+ *
+ *  - Circuit breaker: a provider that fails with 402/429/404/DNS/timeout is skipped for a while,
+ *    so one overloaded free API (e.g. Knight shared key -> 402) stops slowing every request.
+ *  - Hedged requests: next provider starts if the current one is slow (HEDGE_MS), first success wins.
+ *  - Real scrapers (no API key): Savetube, ytmp3.mobi (ymcdn), SaveIG-style Instagram sites.
+ *  - Generic JSON endpoints (community REST APIs). Response shapes differ, so the media url is
+ *    found by walking the JSON. Add your own without code via env vars:
+ *        YT_AUDIO_APIS / YT_VIDEO_APIS / IG_APIS = JSON array of url templates, {url} is replaced:
+ *        ["https://host/api/ytmp3?url={url}&apikey=XXX"]
+ *
+ * NOTE: free third-party endpoints come and go. Run `.apitest` (owner) to see what works from
+ * YOUR host right now.
+ */
+
+const axios = require('axios');
+const crypto = require('crypto');
+const { btch, btchGet } = require('./btch');
+
+const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const HEDGE_MS = parseInt(process.env.PROVIDER_HEDGE_MS || '4000', 10);
+const VIDEO_QUALITY = process.env.YT_VIDEO_QUALITY || '360';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---------------------------------------------------------------------------
+// Circuit breaker
+// ---------------------------------------------------------------------------
+const breaker = new Map(); // name -> { until, reason }
+
+function classify(err) {
+  const status = err?.response?.status;
+  const msg = `${err?.code || ''} ${err?.message || ''}`;
+  if (err?.noRetry) return 0; // "video not found" etc: provider is fine
+  if (status === 402 || status === 429) return 10 * 60e3; // quota / rate limit
+  if (status === 401 || status === 403) return 20 * 60e3; // key/blocked
+  if (status === 404 || status === 410 || /ENOTFOUND|ECONNREFUSED|CERT|EAI_AGAIN/i.test(msg)) return 30 * 60e3; // dead
+  if (/timeout|ECONNABORTED|ETIMEDOUT|ECONNRESET/i.test(msg) || status >= 500) return 2 * 60e3;
+  return 60e3;
+}
+
+const isOpen = (name) => {
+  const b = breaker.get(name);
+  if (!b) return false;
+  if (b.until <= Date.now()) { breaker.delete(name); return false; }
+  return true;
+};
+
+function trip(name, err) {
+  const ms = classify(err);
+  if (!ms) return;
+  breaker.set(name, { until: Date.now() + ms, reason: String(err?.response?.status || err?.code || err?.message || '').slice(0, 60) });
+  console.log(`[providers] ${name} failed (${err?.response?.status || err?.message}); skipping for ${Math.round(ms / 60000)}m`);
+}
+
+const reset = (name) => breaker.delete(name);
+
+/** wrap any async fn with the breaker. Throws {skipped:true} fast while open. */
+async function guarded(name, fn) {
+  if (isOpen(name)) {
+    const e = new Error(`${name} skipped (cooling down: ${breaker.get(name).reason})`);
+    e.skipped = true;
+    throw e;
+  }
+  try {
+    const r = await fn();
+    reset(name);
+    return r;
+  } catch (e) {
+    trip(name, e);
+    throw e;
+  }
+}
+
+function status() {
+  const now = Date.now();
+  return [...breaker.entries()].filter(([, b]) => b.until > now).map(([name, b]) => ({ name, mins: Math.ceil((b.until - now) / 60000), reason: b.reason }));
+}
+
+// ---------------------------------------------------------------------------
+// Hedged runner: sequential order, but start the next provider if one is slow.
+// providers: [{ name, run: async () => value }]
+// ---------------------------------------------------------------------------
+function hedged(label, providers, hedgeMs = HEDGE_MS) {
+  let list = providers.filter((p) => !isOpen(p.name));
+  if (!list.length) list = providers; // everything cooling down: try anyway
+
+  return new Promise((resolve, reject) => {
+    let next = 0;
+    let running = 0;
+    let finished = false;
+    const errors = [];
+    let timer = null;
+
+    const fail = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      const err = new Error(`${label}: all providers failed`);
+      err.errors = errors;
+      err.noMedia = errors.length > 0 && errors.every((e) => e.noMedia);
+      reject(err);
+    };
+
+    const launch = () => {
+      if (finished) return;
+      clearTimeout(timer);
+      if (next >= list.length) {
+        if (running === 0) fail();
+        return;
+      }
+      const p = list[next++];
+      running++;
+      timer = setTimeout(launch, hedgeMs);
+      Promise.resolve()
+        .then(() => p.run())
+        .then((value) => {
+          if (!value) throw Object.assign(new Error('empty result'), { noRetry: true });
+          reset(p.name);
+          if (finished) return;
+          finished = true;
+          clearTimeout(timer);
+          resolve({ provider: p.name, value });
+        })
+        .catch((e) => {
+          errors.push({ provider: p.name, message: e?.message || String(e), status: e?.response?.status, noMedia: !!e?.noRetry });
+          trip(p.name, e);
+          console.log(`[${label}] ${p.name} failed: ${e?.response?.status || ''} ${e?.message}`);
+          running--;
+          if (!finished) launch(); // move on immediately
+        });
+    };
+    launch();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// JSON walking helpers (for generic endpoints with unknown response shape)
+// ---------------------------------------------------------------------------
+const BAD_KEY = /thumb|cover|image|img|poster|avatar|icon|preview|banner|logo|author|channel/i;
+const IMG_EXT = /\.(jpe?g|png|webp|gif|svg)(\?|$)/i;
+const PREF = ['downloadUrl', 'download_url', 'downloadurl', 'download', 'dl', 'dlink', 'link', 'url', 'audio', 'mp3', 'video', 'mp4', 'result', 'data'];
+const rank = (k) => { const i = PREF.findIndex((p) => p.toLowerCase() === k.toLowerCase()); return i === -1 ? 99 : i; };
+
+function pickUrl(node, depth = 0) {
+  if (node == null || depth > 6) return null;
+  if (typeof node === 'string') return /^https?:\/\//i.test(node) && !IMG_EXT.test(node) ? node : null;
+  if (Array.isArray(node)) {
+    for (const x of node) { const r = pickUrl(x, depth + 1); if (r) return r; }
+    return null;
+  }
+  if (typeof node === 'object') {
+    const keys = Object.keys(node).filter((k) => !BAD_KEY.test(k)).sort((a, b) => rank(a) - rank(b));
+    for (const k of keys) { const r = pickUrl(node[k], depth + 1); if (r) return r; }
+  }
+  return null;
+}
+
+function collectUrls(node, out = [], depth = 0) {
+  if (node == null || depth > 6) return out;
+  if (typeof node === 'string') { if (/^https?:\/\//i.test(node)) out.push(node); return out; }
+  if (Array.isArray(node)) { node.forEach((x) => collectUrls(x, out, depth + 1)); return out; }
+  if (typeof node === 'object') {
+    for (const k of Object.keys(node)) if (!BAD_KEY.test(k)) collectUrls(node[k], out, depth + 1);
+  }
+  return out;
+}
+
+const pickTitle = (j) => j?.title || j?.result?.title || j?.data?.title || j?.result?.metadata?.title || j?.data?.metadata?.title || j?.metadata?.title || '';
+
+function apiError(json, fallback = 'API returned no media') {
+  const e = new Error((json && (json.message || json.error || json.msg)) ? String(json.message || json.error || json.msg).slice(0, 120) : fallback);
+  e.noRetry = false;
+  return e;
+}
+
+const getJson = async (url, timeout = 15000, headers = {}) => {
+  const res = await axios.get(url, { timeout, headers: { 'User-Agent': UA, Accept: 'application/json,*/*', ...headers } });
+  return res.data;
+};
+
+// ---------------------------------------------------------------------------
+// YouTube helpers
+// ---------------------------------------------------------------------------
+const YT_ID = /(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|v\/|embed\/|shorts\/|live\/)|music\.youtube\.com\/watch\?v=)([A-Za-z0-9_-]{11})/;
+const ytId = (url) => (String(url).match(YT_ID) || [])[1] || null;
+
+// ---- Savetube (AES-128-CBC protocol, no key needed) ----
+const SAVETUBE_KEY = Buffer.from('C5D58EF67A7584E4A29F6C35BBC4EB12', 'hex');
+const SAVETUBE_HOSTS = ['media.savetube.vip'];
+const stHeaders = { 'content-type': 'application/json', origin: 'https://yt.savetube.me', referer: 'https://yt.savetube.me/', 'user-agent': 'Mozilla/5.0 (Android 15; Mobile; rv:130.0) Gecko/130.0 Firefox/130.0' };
+
+function savetubeDecrypt(enc) {
+  const raw = Buffer.from(enc, 'base64');
+  const decipher = crypto.createDecipheriv('aes-128-cbc', SAVETUBE_KEY, raw.subarray(0, 16));
+  return JSON.parse(Buffer.concat([decipher.update(raw.subarray(16)), decipher.final()]).toString());
+}
+
+async function savetube(url, format) {
+  const id = ytId(url);
+  if (!id) throw Object.assign(new Error('not a youtube url'), { noRetry: true });
+  let cdn = null;
+  let lastErr;
+  for (const host of SAVETUBE_HOSTS) {
+    try {
+      const r = await axios.get(`https://${host}/api/random-cdn`, { headers: stHeaders, timeout: 10000 });
+      if (r.data?.cdn) { cdn = r.data.cdn; break; }
+    } catch (e) { lastErr = e; }
+  }
+  if (!cdn) throw lastErr || new Error('savetube: no cdn');
+
+  const info = await axios.post(`https://${cdn}/v2/info`, { url: `https://www.youtube.com/watch?v=${id}` }, { headers: stHeaders, timeout: 15000 });
+  if (!info.data?.data) throw apiError(info.data, 'savetube: no info');
+  const dec = savetubeDecrypt(info.data.data);
+  const isAudio = format === 'mp3';
+  const dl = await axios.post(`https://${cdn}/download`, {
+    id,
+    downloadType: isAudio ? 'audio' : 'video',
+    quality: isAudio ? '128' : String(format),
+    key: dec.key
+  }, { headers: stHeaders, timeout: 20000 });
+  const link = dl.data?.data?.downloadUrl;
+  if (!link) throw apiError(dl.data, 'savetube: no download url');
+  return { download: link, title: dec.title || '', thumbnail: dec.thumbnail || `https://i.ytimg.com/vi/${id}/hqdefault.jpg`, duration: dec.duration };
+}
+
+// ---- btch backend (hostinger-bot/btch-downloader endpoints) ----
+// Backend is flaky and its response shape drifts (logs: "no mp3 url" while mp4 works, or the reverse).
+// So: read the RAW json, find the url by key name anywhere in it, retry once, and for audio fall back
+// to the mp4 url (song.js converts any container to mp3 with ffmpeg).
+const KEY_AUDIO = /^(mp3|audio|audio_url|audiourl|download_mp3|dlmp3|url_mp3)$/i;
+const KEY_VIDEO = /^(mp4|video|video_url|videourl|download_mp4|dlmp4|url_mp4)$/i;
+
+function findByKey(node, re, depth = 0) {
+  if (node == null || depth > 6) return null;
+  if (Array.isArray(node)) {
+    for (const x of node) { const r = findByKey(x, re, depth + 1); if (r) return r; }
+    return null;
+  }
+  if (typeof node === 'object') {
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (re.test(k)) {
+        if (typeof v === 'string' && /^https?:\/\//i.test(v)) return v;
+        const r = pickUrl(v);
+        if (r) return r;
+      }
+    }
+    for (const k of Object.keys(node)) {
+      if (node[k] && typeof node[k] === 'object') { const r = findByKey(node[k], re, depth + 1); if (r) return r; }
+    }
+  }
+  return null;
+}
+
+async function btchYt(url, kind) {
+  let lastErr;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const raw = await btchGet('youtube', url, 45000);
+      const audio = findByKey(raw, KEY_AUDIO);
+      const video = findByKey(raw, KEY_VIDEO);
+      const link = kind === 'mp3' ? (audio || video) : (video || null);
+      if (link) {
+        const j = raw?.result || raw?.data || raw || {};
+        return { download: link, title: j.title || raw?.title || '', thumbnail: j.thumbnail || raw?.thumbnail, converted: kind === 'mp3' && !audio };
+      }
+      const shape = raw && typeof raw === 'object' ? Object.keys(raw).slice(0, 8).join(',') : typeof raw;
+      lastErr = new Error(`btch youtube: no ${kind} url (response keys: ${shape})`);
+    } catch (e) {
+      lastErr = e;
+    }
+    if (attempt === 0) await sleep(1500);
+  }
+  throw lastErr;
+}
+
+// ---- generic JSON endpoint factory ----
+function genericYt(name, template, kind /* audio|video */) {
+  return {
+    name,
+    run: async (url) => {
+      const full = template.replace('{url}', encodeURIComponent(url)).replace('{q}', VIDEO_QUALITY);
+      const j = await getJson(full, 20000);
+      if (j && (j.status === false || j.success === false || j.ok === false)) throw apiError(j);
+      const link = pickUrl(j);
+      if (!link) throw apiError(j);
+      return { download: link, title: pickTitle(j) };
+    }
+  };
+}
+
+function genericIg(name, template) {
+  return {
+    name,
+    run: async (url) => {
+      const j = await getJson(template.replace('{url}', encodeURIComponent(url)), 20000);
+      if (j && (j.status === false || j.success === false || j.ok === false)) throw apiError(j);
+      const urls = [...new Set(collectUrls(j))];
+      if (!urls.length) throw apiError(j);
+      return { data: urls.map((u) => ({ url: u })), title: pickTitle(j) };
+    }
+  };
+}
+
+const envList = (key) => {
+  try { const v = JSON.parse(process.env[key] || '[]'); return Array.isArray(v) ? v.filter((x) => typeof x === 'string' && x.includes('{url}')) : []; } catch { return []; }
+};
+
+// Optional custom REST endpoints can be added via env vars:
+// YT_AUDIO_APIS / YT_VIDEO_APIS / IG_APIS (JSON array of URL templates containing {url}).
+const YT_AUDIO_ENDPOINTS = [];
+const YT_VIDEO_ENDPOINTS = [];
+const IG_ENDPOINTS = [];
+const AJAX_HOSTS = [];
+
+function parseAjaxHtml(html) {
+  const out = [];
+  const seen = new Set();
+  const re = /<a\b[^>]*?href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi;
+  let m;
+  while ((m = re.exec(html))) {
+    const href = m[1].replace(/&amp;/g, '&');
+    const text = m[2].replace(/<[^>]+>/g, ' ').toLowerCase();
+    const tag = m[0].toLowerCase();
+    const isDownload = /download-items__btn|abutton|btn-premium|download/.test(tag) || /download/.test(text);
+    if (!isDownload) continue;
+    if (/saveig\.|igdownloader\.|yt1s\.io|play\.google|apps\.apple|facebook\.com|twitter\.com|t\.me\//i.test(href) && !/[?&](token|file|dl)=/.test(href)) continue;
+    if (seen.has(href)) continue;
+    seen.add(href);
+    const type = /photo|image|jpg|jpeg|png|webp/.test(text) ? 'image' : /video|mp4/.test(text) ? 'video' : undefined;
+    out.push({ url: href, type });
+  }
+  return out;
+}
+
+function ajaxProvider(h) {
+  return {
+    name: `ajax-${h.name}`,
+    run: async (url) => {
+      const body = new URLSearchParams(h.form(url)).toString();
+      const res = await axios.post(`${h.base}/api/ajaxSearch`, body, {
+        timeout: 20000,
+        headers: {
+          'User-Agent': UA,
+          'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+          Accept: '*/*',
+          Origin: h.base,
+          Referer: `${h.base}/`,
+          'X-Requested-With': 'XMLHttpRequest'
+        }
+      });
+      const d = res.data;
+      if (!d || d.status !== 'ok' || typeof d.data !== 'string') throw apiError(d, `${h.name}: bad response`);
+      const media = parseAjaxHtml(d.data);
+      if (!media.length) throw Object.assign(new Error(`${h.name}: no links (private/deleted post?)`), { noRetry: false });
+      return { data: media };
+    }
+  };
+}
+
+
+// ---------------------------------------------------------------------------
+// apisamra.store - PRIMARY for every service it supports. Pattern: GET {base}/{service}/info?url=
+// Services: youtube drive terabox instagram dailymotion snapchat mega facebook mediafire
+// Response schema is not documented, so media is found by walking the JSON.
+// Override host with SAMRA_BASE env.
+// ---------------------------------------------------------------------------
+const SAMRA_BASE = () => String(process.env.SAMRA_BASE || 'https://apisamra.store').replace(/\/+$/, '');
+const URL_KEYS = ['url', 'link', 'download', 'downloadUrl', 'download_url', 'dl', 'src', 'stream', 'streamUrl', 'stream_url', 'direct', 'directLink', 'direct_link'];
+const A_HINT = /audio|mp3|m4a|aac|opus|ogg|wav/i;
+const V_HINT = /video|mp4|webm|mkv|mov/i;
+
+async function samraGet(service, url, timeout = 30000) {
+  const res = await axios.get(`${SAMRA_BASE()}/${service}/info`, {
+    params: { url },
+    timeout,
+    headers: { 'User-Agent': UA, Accept: 'application/json,*/*' }
+  });
+  const j = res.data;
+  if (j == null || typeof j === 'string' && !j.trim()) throw apiError(null, `samra ${service}: empty response`);
+  if (typeof j === 'object' && (j.status === false || j.success === false || j.ok === false || (j.error && !j.data && !j.result))) throw apiError(j, `samra ${service}: error`);
+  return j;
+}
+
+/** every media candidate in the JSON: { url, hint } where hint = text describing it (key, mime, ext, quality, type) */
+function samraCandidates(node, hint = '', out = [], depth = 0, allowImg = false) {
+  if (node == null || depth > 7) return out;
+  if (typeof node === 'string') {
+    if (/^https?:\/\//i.test(node) && (allowImg || !IMG_EXT.test(node))) out.push({ url: node, hint });
+    return out;
+  }
+  if (Array.isArray(node)) { node.forEach((x) => samraCandidates(x, hint, out, depth + 1, allowImg)); return out; }
+  if (typeof node === 'object') {
+    const own = ['type', 'mime', 'mimeType', 'mime_type', 'ext', 'extension', 'format', 'quality', 'label', 'kind']
+      .map((k) => (typeof node[k] === 'string' || typeof node[k] === 'number' ? node[k] : '')).join(' ');
+    for (const k of Object.keys(node)) {
+      if (BAD_KEY.test(k) && !URL_KEYS.includes(k)) continue;
+      samraCandidates(node[k], `${hint} ${k} ${own}`, out, depth + 1, allowImg);
+    }
+  }
+  return out;
+}
+
+const samraTitle = (j) => pickTitle(j) || j?.result?.name || j?.data?.name || j?.name || j?.filename || j?.result?.filename || j?.data?.filename || '';
+const samraThumb = (j) => j?.thumbnail || j?.thumb || j?.result?.thumbnail || j?.data?.thumbnail || '';
+
+/** YouTube: kind = mp3 | mp4 -> { download, title, thumbnail } */
+async function samraYt(url, kind) {
+  const j = await samraGet('youtube', url);
+  const c = [...new Map(samraCandidates(j).map((x) => [x.url, x])).values()];
+  const audio = c.filter((x) => A_HINT.test(x.hint) && !V_HINT.test(x.hint.replace(/audio\S*/gi, '')));
+  const video = c.filter((x) => V_HINT.test(x.hint) && !A_HINT.test(x.hint.replace(/video\S*/gi, '')));
+  const q = (x) => { const m = x.hint.match(/(\d{3,4})\s*p?/); return m ? parseInt(m[1], 10) : 0; };
+  // video: best quality not above VIDEO_QUALITY->720 cap (WhatsApp friendly), else lowest available
+  const cap = Math.max(parseInt(VIDEO_QUALITY, 10) || 360, 720);
+  const vSorted = [...video].sort((a, b) => q(b) - q(a));
+  const vPick = vSorted.find((x) => q(x) && q(x) <= cap) || vSorted[vSorted.length - 1];
+  const link = kind === 'mp3' ? (audio[0] || vPick || c[0])?.url : (vPick || c[0])?.url;
+  if (!link) throw apiError(j, 'samra youtube: no media url');
+  return { download: link, title: samraTitle(j), thumbnail: samraThumb(j), converted: kind === 'mp3' && !audio.length };
+}
+
+/** any other service -> { data:[{url,type}], title, thumbnail } (urls de-duplicated) */
+async function samraMedia(service, url) {
+  const j = await samraGet(service, url);
+  const seen = new Set();
+  const data = [];
+  for (const x of samraCandidates(j, '', [], 0, true)) {
+    if (seen.has(x.url)) continue;
+    seen.add(x.url);
+    const type = A_HINT.test(x.hint) && !V_HINT.test(x.hint) ? 'audio' : V_HINT.test(x.hint) || /\.(mp4|mov|webm|mkv)(\?|$)/i.test(x.url) ? 'video' : undefined;
+    if (/\.(jpe?g|png|webp|gif)(\?|$)/i.test(x.url) && !/image|photo|picture|jpg|jpeg|png/i.test(x.hint)) continue; // thumbnails
+    data.push({ url: x.url, type: type || (/\.(jpe?g|png|webp|gif)(\?|$)/i.test(x.url) ? 'image' : undefined) });
+  }
+  if (!data.length) throw apiError(j, `samra ${service}: no media url`);
+  return { data, title: samraTitle(j), thumbnail: samraThumb(j) };
+}
+
+// ---------------------------------------------------------------------------
+// Public registries (also used by `.apitest`)
+// ---------------------------------------------------------------------------
+const mk = (list, fn, kind) => list.map(([name, tpl]) => fn(name, tpl, kind));
+
+function buildAudio() {
+  return [
+    { name: 'samra-yt-mp3', run: (u) => samraYt(u, 'mp3') }, // primary
+    { name: 'savetube-mp3', run: (u) => savetube(u, 'mp3') },
+    { name: 'btch-yt-mp3', run: async (u) => btchYt(u, 'mp3') },
+    ...mk(YT_AUDIO_ENDPOINTS, genericYt, 'audio'),
+    ...envList('YT_AUDIO_APIS').map((t, i) => genericYt('custom-audio-' + (i + 1), t, 'audio'))
+  ];
+}
+function buildVideo() {
+  return [
+    { name: 'samra-yt-mp4', run: (u) => samraYt(u, 'mp4') }, // primary
+    { name: 'savetube-mp4', run: (u) => savetube(u, VIDEO_QUALITY) },
+    { name: 'btch-yt-mp4', run: async (u) => btchYt(u, 'mp4') },
+    ...mk(YT_VIDEO_ENDPOINTS, genericYt, 'video'),
+    ...envList('YT_VIDEO_APIS').map((t, i) => genericYt('custom-video-' + (i + 1), t, 'video'))
+  ];
+}
+function buildInstagram() {
+  return [
+    { name: 'samra-ig', run: (u) => samraMedia('instagram', u) }, // primary
+    ...AJAX_HOSTS.map(ajaxProvider),
+    ...mk(IG_ENDPOINTS, genericIg),
+    ...envList('IG_APIS').map((t, i) => genericIg('custom-ig-' + (i + 1), t))
+  ];
+}
+
+const REGISTRY = { ytAudio: buildAudio(), ytVideo: buildVideo(), instagram: buildInstagram() };
+
+const ytAudio = async (url) => (await hedged('ytAudio', REGISTRY.ytAudio.map((p) => ({ name: p.name, run: () => p.run(url) })))).value;
+const ytVideo = async (url) => (await hedged('ytVideo', REGISTRY.ytVideo.map((p) => ({ name: p.name, run: () => p.run(url) })))).value;
+const instagram = async (url) => (await hedged('instagram', REGISTRY.instagram.map((p) => ({ name: p.name, run: () => p.run(url) })))).value;
+
+module.exports = {
+  guarded, hedged, status, reset, isOpen,
+  btchYt, savetube,
+  samraGet, samraYt, samraMedia,
+  ytAudio, ytVideo, instagram,
+  REGISTRY,
+  pickUrl, collectUrls, findByKey, pickTitle
+};
