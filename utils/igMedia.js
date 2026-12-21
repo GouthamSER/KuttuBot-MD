@@ -14,27 +14,33 @@ const MAX_BYTES = 100 * 1024 * 1024;
 async function fetchMediaFile(mediaUrl, isVideo, maxBytes = MAX_BYTES) {
   const dir = getTempDir();
   const filePath = path.join(dir, `ig_${Date.now()}_${Math.random().toString(36).slice(2, 8)}.${isVideo ? 'mp4' : 'jpg'}`);
+  const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+  const accept = isVideo ? 'video/mp4,video/*,*/*;q=0.8' : 'image/avif,image/webp,image/*,*/*;q=0.8';
+  // IG CDN wants an instagram Referer; proxy/third-party download hosts (samra etc) often reject it.
+  // Try each header set until one returns real media instead of an HTML page.
+  const headerSets = [
+    { 'User-Agent': UA, Referer: 'https://www.instagram.com/', Origin: 'https://www.instagram.com', Accept: accept },
+    { 'User-Agent': UA, Accept: accept },
+    { 'User-Agent': 'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36', Accept: '*/*' }
+  ];
 
-  const res = await axios.get(mediaUrl, {
-    responseType: 'stream',
-    timeout: 30000,
-    maxRedirects: 5,
-    validateStatus: (s) => s >= 200 && s < 300,
-    headers: {
-      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
-      'Referer': 'https://www.instagram.com/',
-      'Origin': 'https://www.instagram.com',
-      'Accept': isVideo ? 'video/mp4,video/*,*/*;q=0.8' : 'image/avif,image/webp,image/*,*/*;q=0.8'
-    }
-  });
+  let res = null;
+  let lastErr = null;
+  for (const headers of headerSets) {
+    try {
+      const r = await axios.get(mediaUrl, { responseType: 'stream', timeout: 30000, maxRedirects: 5, validateStatus: (s) => s >= 200 && s < 300, headers });
+      const ct = (r.headers['content-type'] || '').toLowerCase();
+      if (/text\/html|application\/json/.test(ct)) { r.data.destroy(); lastErr = new Error(`blocked: got HTML page instead of media (${new URL(mediaUrl).host} rejected request)`); continue; }
+      res = r;
+      break;
+    } catch (e) { lastErr = e; }
+  }
+  if (!res) throw lastErr || new Error('download failed');
 
   try {
     const contentType = (res.headers['content-type'] || '').toLowerCase();
     const expectedPrefix = isVideo ? 'video/' : 'image/';
-    if (/text\/html/.test(contentType)) {
-      throw new Error('blocked: got HTML page instead of media (IG CDN rejected request)');
-    }
-    if (contentType && !contentType.startsWith(expectedPrefix) && contentType !== 'application/octet-stream') {
+    if (contentType && !contentType.startsWith(expectedPrefix) && contentType !== 'application/octet-stream' && !/^(video|image)\//.test(contentType)) {
       throw new Error(`unexpected content-type: ${contentType}`);
     }
     const declared = parseInt(res.headers['content-length'] || '0', 10);
