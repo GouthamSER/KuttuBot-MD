@@ -99,4 +99,47 @@ function remuxMp4(filePath) {
   });
 }
 
-module.exports = { fetchMediaFile, detectMediaType, remuxMp4 };
+// ffmpeg -i <file> (no ffprobe needed): parse streams from stderr
+function probeMedia(filePath) {
+  return new Promise((resolve) => {
+    let err = '';
+    try {
+      const ff = require('child_process').spawn(require('./ffmpeg'), ['-hide_banner', '-i', filePath]);
+      ff.stderr.on('data', (d) => { if (err.length < 20000) err += d; });
+      ff.on('error', () => resolve({}));
+      ff.on('close', () => {
+        const v = err.match(/Video:\s*([a-z0-9_]+)[^\n]*?(\d{2,5})x(\d{2,5})/i);
+        const a = err.match(/Audio:\s*([a-z0-9_]+)/i);
+        const d = err.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+        resolve({
+          video: v ? v[1].toLowerCase() : null,
+          width: v ? parseInt(v[2], 10) : 0,
+          height: v ? parseInt(v[3], 10) : 0,
+          audio: a ? a[1].toLowerCase() : null,
+          duration: d ? (+d[1]) * 3600 + (+d[2]) * 60 + parseFloat(d[3]) : 0,
+          yuv420p: /yuv420p/.test(err)
+        });
+      });
+    } catch { resolve({}); }
+  });
+}
+
+// Re-encode to baseline-safe H.264/AAC (only when codec is not WhatsApp friendly). file -> file.
+function transcodeMp4(filePath) {
+  return new Promise((resolve) => {
+    const out = filePath.replace(/\.mp4$/i, '') + '_h264.mp4';
+    try {
+      const ff = require('child_process').spawn(require('./ffmpeg'), ['-y', '-i', filePath, '-map', '0:v:0', '-map', '0:a:0?', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '28', '-pix_fmt', 'yuv420p', '-vf', 'scale=trunc(iw/2)*2:trunc(ih/2)*2', '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', out]);
+      const timer = setTimeout(() => ff.kill('SIGKILL'), 120000);
+      ff.on('error', () => { clearTimeout(timer); resolve(filePath); });
+      ff.on('close', (code) => {
+        clearTimeout(timer);
+        try { if (code === 0 && fs.statSync(out).size > 512) { fs.promises.unlink(filePath).catch(() => {}); return resolve(out); } } catch {}
+        fs.promises.unlink(out).catch(() => {});
+        resolve(filePath);
+      });
+    } catch { resolve(filePath); }
+  });
+}
+
+module.exports = { fetchMediaFile, detectMediaType, remuxMp4, probeMedia, transcodeMp4 };
