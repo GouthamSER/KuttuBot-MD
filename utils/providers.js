@@ -540,7 +540,12 @@ function samraCollapse(j, srcUrl) {
   const imgs = all.filter((c) => candType(c) === 'image');
 
   if (isSingle) {
-    if (vids.length) return [{ ...bestVariant(vids), type: 'video' }];
+    if (vids.length) {
+      const best = bestVariant(vids);
+      // other candidates kept as fallbacks (caller probes codecs/audio and moves on if the first is bad)
+      const alts = vids.filter((v) => v.url !== best.url).sort((a, b) => qOf(b.hint) - qOf(a.hint)).map((v) => v.url).slice(0, 3);
+      return [{ ...best, type: 'video', alts }];
+    }
     if (imgs.length) return [{ ...imgs[0], type: 'image' }];
     return all.slice(0, 1);
   }
@@ -576,7 +581,11 @@ async function samraMedia(service, url) {
   const items = samraCollapse(j, url);
   if (!items.length) throw apiError(j, `samra ${service}: no media url`);
   console.log(`[samra ${service}] ${items.length} item(s): ${items.map((i) => i.type || '?').join(',')}`);
-  return { data: items.map((c) => ({ url: c.url, type: c.type })), title: samraTitle(j), thumbnail: samraThumb(j) };
+  if (service === 'instagram') { // compact candidate dump so a bad pick can be diagnosed from the log
+    const dump = samraCandidates(j, '', [], 0, true).map((c) => `${pathKey(c.url).slice(0, 60)} [${c.hint.replace(/\s+/g, ' ').trim().slice(0, 50)}]`);
+    console.log(`[samra ${service}] candidates:\n  ` + dump.slice(0, 12).join('\n  '));
+  }
+  return { data: items.map((c) => ({ url: c.url, type: c.type, alts: c.alts })), title: samraTitle(j), thumbnail: samraThumb(j) };
 }
 
 // ---------------------------------------------------------------------------
