@@ -69,4 +69,28 @@ async function detectMediaType(mediaUrl) {
   return null;
 }
 
-module.exports = { fetchMediaFile, detectMediaType };
+// Remux mp4 -> faststart, non-fragmented (file -> file, no RAM). IG/DASH CDNs often serve fragmented
+// mp4 (or moov at the end) which WhatsApp shows as undownloadable/blurred. Copy streams, no re-encode.
+// Returns new path (old file removed); on any failure returns the original path.
+function remuxMp4(filePath) {
+  return new Promise((resolve) => {
+    const out = filePath.replace(/\.mp4$/i, '') + '_fs.mp4';
+    let done = false;
+    const finish = (p) => { if (!done) { done = true; resolve(p); } };
+    try {
+      const ff = require('child_process').spawn(require('./ffmpeg'), ['-y', '-i', filePath, '-map', '0:v:0?', '-map', '0:a:0?', '-c', 'copy', '-movflags', '+faststart', out]);
+      const timer = setTimeout(() => { ff.kill('SIGKILL'); }, 60000);
+      ff.on('error', () => { clearTimeout(timer); fs.promises.unlink(out).catch(() => {}); finish(filePath); });
+      ff.on('close', (code) => {
+        clearTimeout(timer);
+        try {
+          if (code === 0 && fs.statSync(out).size > 512) { fs.promises.unlink(filePath).catch(() => {}); return finish(out); }
+        } catch {}
+        fs.promises.unlink(out).catch(() => {});
+        finish(filePath);
+      });
+    } catch { finish(filePath); }
+  });
+}
+
+module.exports = { fetchMediaFile, detectMediaType, remuxMp4 };
