@@ -6,7 +6,7 @@ const APIs = require('../../utils/api');
 const igdl = APIs.igdlWithKnight;
 const axios = require('axios');
 const fs = require('fs');
-const { fetchMediaFile, detectMediaType, remuxMp4 } = require('../../utils/igMedia');
+const { fetchMediaFile, detectMediaType, remuxMp4, probeMedia, transcodeMp4 } = require('../../utils/igMedia');
 const config = require('../../config');
 
 // Store processed message IDs to prevent duplicates
@@ -163,14 +163,31 @@ module.exports = {
           if (isVideo) {
             // Stream direct URL to WA often fails for video (IG CDN blocks/timeouts on big fetch).
             // Pull + validate bytes ourselves first, then hand baileys a Buffer.
-            tmpFile = await fetchMediaFile(mediaUrl, true);
-            tmpFile = await remuxMp4(tmpFile); // WhatsApp-safe mp4 (faststart, non-fragmented)
-            console.log(`[insta] sending video ${(fs.statSync(tmpFile).size / 1048576).toFixed(1)}MB`);
-
+            // try main url, then alternates, until one has video AND audio
+            let info = {};
+            let firstGood = null;
+            for (const u of [mediaUrl, ...(media.alts || [])].slice(0, 3)) {
+              let f;
+              try { f = await fetchMediaFile(u, true); } catch (fe) { console.log('[insta] candidate failed:', fe.message); continue; }
+              f = await remuxMp4(f); // faststart, non-fragmented
+              const pi = await probeMedia(f);
+              console.log(`[insta] candidate ${(fs.statSync(f).size / 1048576).toFixed(1)}MB video=${pi.video} audio=${pi.audio} ${pi.width}x${pi.height} ${pi.duration.toFixed ? pi.duration.toFixed(1) : 0}s`);
+              if (pi.video && pi.audio) { tmpFile = f; info = pi; break; }
+              if (!firstGood && pi.video) { firstGood = { f, pi }; } else fs.promises.unlink(f).catch(() => {});
+            }
+            if (!tmpFile && firstGood) { tmpFile = firstGood.f; info = firstGood.pi; }
+            if (!tmpFile) throw new Error('no playable video stream from provider');
+            if (info.video && (info.video !== 'h264' || (info.audio && info.audio !== 'aac') || (info.yuv420p === false))) {
+              console.log(`[insta] re-encoding (${info.video}/${info.audio}) to h264/aac`);
+              tmpFile = await transcodeMp4(tmpFile);
+            }
             const vsize = fs.statSync(tmpFile).size;
+            console.log(`[insta] sending video ${(vsize / 1048576).toFixed(1)}MB ${Math.round(info.duration || 0)}s`);
+
             await sock.sendMessage(chatId, {
               video: vsize <= 30 * 1024 * 1024 ? await fs.promises.readFile(tmpFile) : { url: tmpFile },
               mimetype: 'video/mp4',
+              ...(info.duration ? { seconds: Math.round(info.duration) } : {}),
               caption: buildCaption(downloadData, i, mediaToDownload.length)
             }, { quoted: msg });
           } else {
