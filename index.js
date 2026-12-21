@@ -28,6 +28,7 @@ process.env.PUPPETEER_CACHE_DIR = process.env.PUPPETEER_CACHE_DIR || '/tmp/puppe
 })();
 
 const { initializeTempSystem } = require('./utils/tempManager');
+require('./utils/memGuard').start();
 const { startCleanup } = require('./utils/cleanup');
 initializeTempSystem();
 startCleanup();
