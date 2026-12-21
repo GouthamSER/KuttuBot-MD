@@ -534,7 +534,9 @@ function findItemArray(node, depth = 0, best = { arr: null }) {
  */
 function samraCollapse(j, srcUrl) {
   const isSingle = /\/(reels?|tv)\//i.test(String(srcUrl)) || /\/(watch|video|videos|spotlight|share\/v)\b/i.test(String(srcUrl)) || /fb\.watch|youtu/i.test(String(srcUrl));
-  const clean = (list) => dedupeCands(list.filter((c) => !THUMB.test(c.hint)));
+  // drop covers/thumbs AND page links (source_link = the post page itself, not media)
+  const isPage = (c) => /source|permalink|page_?url|share/i.test(c.hint) || /^(www\.)?(instagram|facebook)\.com\/(p|reels?|tv|watch|stories|share)\b/i.test(pathKey(c.url));
+  const clean = (list) => dedupeCands(list.filter((c) => !THUMB.test(c.hint) && !isPage(c)));
   const all = clean(samraCandidates(j, '', [], 0, true));
   const vids = all.filter((c) => candType(c) === 'video');
   const imgs = all.filter((c) => candType(c) === 'image');
