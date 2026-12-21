@@ -167,8 +167,9 @@ module.exports = {
             tmpFile = await remuxMp4(tmpFile); // WhatsApp-safe mp4 (faststart, non-fragmented)
             console.log(`[insta] sending video ${(fs.statSync(tmpFile).size / 1048576).toFixed(1)}MB`);
 
+            const vsize = fs.statSync(tmpFile).size;
             await sock.sendMessage(chatId, {
-              video: { url: tmpFile },
+              video: vsize <= 30 * 1024 * 1024 ? await fs.promises.readFile(tmpFile) : { url: tmpFile },
               mimetype: 'video/mp4',
               caption: buildCaption(downloadData, i, mediaToDownload.length)
             }, { quoted: msg });
@@ -177,7 +178,7 @@ module.exports = {
             tmpFile = await fetchMediaFile(mediaUrl, false);
 
             await sock.sendMessage(chatId, {
-              image: { url: tmpFile },
+              image: await fs.promises.readFile(tmpFile),
               caption: buildCaption(downloadData, i, mediaToDownload.length)
             }, { quoted: msg });
           }
@@ -188,7 +189,15 @@ module.exports = {
           }
           
         } catch (mediaError) {
-          console.error(`Error downloading media ${i + 1}:`, mediaError);
+          console.error(`Error downloading media ${i + 1}:`, mediaError.message);
+          try {
+            // last resort: let Baileys fetch the url itself (skip if url is known HTML: would upload a broken file)
+            if (/got HTML|too large|unexpected content-type/.test(mediaError.message)) throw mediaError;
+            await sock.sendMessage(chatId, isVideo
+              ? { video: { url: mediaToDownload[i].url }, mimetype: 'video/mp4', caption: buildCaption(downloadData, i, mediaToDownload.length) }
+              : { image: { url: mediaToDownload[i].url }, caption: buildCaption(downloadData, i, mediaToDownload.length) }, { quoted: msg });
+            continue;
+          } catch (e2) { console.error('direct send failed:', e2.message); }
           await extra.reply(`⚠️ Item ${i + 1} failed (${isVideo ? 'video' : 'image'}): ${mediaError.message}`);
         } finally {
           if (tmpFile) fs.promises.unlink(tmpFile).catch(() => {});
