@@ -6,7 +6,7 @@ const APIs = require('../../utils/api');
 const igdl = APIs.igdlWithKnight;
 const axios = require('axios');
 const fs = require('fs');
-const { fetchMediaFile, detectMediaType } = require('../../utils/igMedia');
+const { fetchMediaFile, detectMediaType, remuxMp4 } = require('../../utils/igMedia');
 const config = require('../../config');
 
 // Store processed message IDs to prevent duplicates
@@ -164,6 +164,8 @@ module.exports = {
             // Stream direct URL to WA often fails for video (IG CDN blocks/timeouts on big fetch).
             // Pull + validate bytes ourselves first, then hand baileys a Buffer.
             tmpFile = await fetchMediaFile(mediaUrl, true);
+            tmpFile = await remuxMp4(tmpFile); // WhatsApp-safe mp4 (faststart, non-fragmented)
+            console.log(`[insta] sending video ${(fs.statSync(tmpFile).size / 1048576).toFixed(1)}MB`);
 
             await sock.sendMessage(chatId, {
               video: { url: tmpFile },
