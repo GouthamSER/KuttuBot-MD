@@ -560,6 +560,13 @@ http.createServer((req, res) => {
   console.log(`🌐 Health server running on port ${PORT}`);
 });
 
+// Render free tier sleeps after 15 min without inbound traffic: ping own public URL.
+if (process.env.RENDER_EXTERNAL_URL) {
+  setInterval(() => {
+    fetch(`${process.env.RENDER_EXTERNAL_URL}/health`).catch(() => {});
+  }, 10 * 60 * 1000);
+}
+
 // Proactively delete Puppeteer cache so it doesn't fill disk on panels
 cleanupPuppeteerCache();
 
@@ -569,6 +576,10 @@ require('./database').init().then(() => startBot()).catch(err => {
 });
 
 // Handle process termination
+// Node as PID 1 ignores SIGTERM unless handled. Exit fast so old and new
+// instances don't share one WhatsApp session during a redeploy.
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => process.exit(0));
+
 process.on('uncaughtException', (err) => {
   // Handle ENOSPC errors gracefully without crashing
   if (err.code === 'ENOSPC' || err.errno === -28 || err.message?.includes('no space left on device')) {
