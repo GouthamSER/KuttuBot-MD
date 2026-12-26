@@ -1,12 +1,12 @@
 /**
  * Memory guard: logs RSS, and when it climbs near the container limit drops old temp media + runs GC.
  * Also exports a tiny semaphore so heavy media commands never overlap (each holds big buffers/streams).
- * env: MEM_SOFT_MB (default 200) | MEM_LOG=0 to silence
+ * env: MEM_SOFT_MB (default 280) | MEM_LOG=0 to silence
  */
 const fs = require('fs');
 const path = require('path');
 
-const SOFT = parseInt(process.env.MEM_SOFT_MB || '200', 10) * 1048576;
+const SOFT = parseInt(process.env.MEM_SOFT_MB || '280', 10) * 1048576;
 const mb = (n) => Math.round(n / 1048576);
 
 function sweepTemp(maxAgeMs) {
@@ -22,6 +22,7 @@ function sweepTemp(maxAgeMs) {
 }
 
 let started = false;
+let lastWarn = 0;
 function start() {
   if (started) return;
   started = true;
@@ -31,9 +32,10 @@ function start() {
     if (m.rss > SOFT) {
       const swept = sweepTemp(30e3);
       if (global.gc) global.gc();
+      // still sweep every tick, but log at most once per 5 min
+      if (process.env.MEM_LOG === '0' || Date.now() - lastWarn < 5 * 60e3) return;
+      lastWarn = Date.now();
       console.log(`[mem] rss ${mb(m.rss)}MB heap ${mb(m.heapUsed)}MB ext ${mb(m.external + m.arrayBuffers)}MB > soft ${mb(SOFT)}MB; swept ${swept} temp files${global.gc ? ', gc' : ''}`);
-    } else if (process.env.MEM_LOG !== '0' && m.rss > SOFT * 0.8) {
-      console.log(`[mem] rss ${mb(m.rss)}MB`);
     }
   }, 20000);
   t.unref();
