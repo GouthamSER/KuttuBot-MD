@@ -272,7 +272,9 @@ async function startBot() {
   const sessionFile = path.join(sessionFolder, 'creds.json');
 
   // Check if sessionID is provided and process KuttuBotMD! format session
-  if (config.sessionID && config.sessionID.startsWith('KuttuBotMD!')) {
+  // Only seed from SESSION_ID when no creds exist, so restarts keep the newer saved creds.
+  // To switch to a new SESSION_ID, delete the session folder first.
+  if (!fs.existsSync(sessionFile) && config.sessionID && config.sessionID.startsWith('KuttuBotMD!')) {
     try {
       const [header, b64data] = config.sessionID.split('!');
 
